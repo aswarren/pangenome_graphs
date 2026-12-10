@@ -22,7 +22,8 @@ from subprocess import Popen, PIPE, STDOUT
 import time
 import requests
 import logging
-import urllib 
+import urllib
+import urllib.parse
 import collections
 
 embed_info = False
@@ -184,60 +185,107 @@ class featureParser():
     def chunker(self, seq, size):
         return (seq[pos:pos + size] for pos in range(0, len(seq), size))
 
-    def genome_id_feature_gen(self, limit=100000):
-        genome_ids =[]
+    def genome_id_feature_gen(self, limit=25000):
+        genome_ids = []
+        seen_gids = set()
 
         # Will open all files, or stdin if no arguments passed
         for line in fileinput.input(files=self.feature_files):
             delim = r'; |, |,|;| |\t'
             parsed = re.split(delim, line.strip())
-            
+
             for l in parsed:
-                # FIX 1: Strip single quotes AND double quotes
+                # Strip single quotes AND double quotes
                 clean_id = l.strip().replace('"', '').replace("'", "")
-                if clean_id and clean_id != "genome_id":
+                if clean_id and clean_id != "genome_id" and clean_id not in seen_gids:
+                    seen_gids.add(clean_id)
                     genome_ids.append(clean_id)
-                    
+
         logging.info("genome_ids: " + ",".join(genome_ids))
-        
-        # Process in chunks of 10 genomes
-        for gids in self.chunker(genome_ids, 10):
+
+        # BV-BRC p3-api enforces a hard server-side maximum of 25,000 rows per HTTP request.
+        # Paginate each chunk with limit(page_size,offset) and a unique sort tie-breaker (+patric_id)
+        # so multi-genome batches never silently truncate at 25,000 features.
+        page_size = min(int(limit), 25000) if limit and int(limit) > 0 else 25000
+        base = "https://www.bv-brc.org/api/genome_feature/"
+        select = (
+            "select(genome_id,genome_name,accession,annotation,feature_type,patric_id,"
+            "refseq_locus_tag,alt_locus_tag,uniprotkb_accession,start,end,strand,na_length,"
+            "gene,product,figfam_id,plfam_id,pgfam_id,go,ec,pathway,aa_sequence_md5)"
+            "&sort(+genome_id,+accession,+start,+patric_id)"
+        )
+        headers = {
+            "accept": "text/tsv",
+            "content-type": "application/rqlquery+x-www-form-urlencoded"
+        }
+
+        for gids in self.chunker(genome_ids, 5):
             gids_str = ",".join(gids)
-            selectors =[
+            selectors = [
                 "ne(feature_type,source)",
                 "eq(annotation,PATRIC)",
                 f"in({self.feature_selector},({gids_str}))"
             ]
-            genomes = f"and({','.join(selectors)})"   
-            
-            limit_str = f"limit({limit})"
-            
-            select = "select(genome_id,genome_name,accession,annotation,feature_type,patric_id,refseq_locus_tag,alt_locus_tag,uniprotkb_accession,start,end,strand,na_length,gene,product,figfam_id,plfam_id,pgfam_id,go,ec,pathway,aa_sequence_md5)&sort(+genome_id,+accession,+start)"
-            base = "https://www.bv-brc.org/api/genome_feature/" 
-            query = "&".join([genomes, limit_str, select])
-            
-            # --- FIX 2: URL Encode the query to protect the + signs! ---
-            # We keep RQL syntax safe, but + will become %2B
-            encoded_query = urllib.parse.quote(query, safe='&()=,')
+            genomes = f"and({','.join(selectors)})"
 
-            # ---------------------------------------------------
-            # UNCOMMENT THIS BLOCK TO GET A BROWSER-TESTABLE GET URL
-            #get_url = f"{base}?{urllib.parse.quote(query, safe='&()=+,')}"
-            #logging.warning(f"\n[DEBUG] Browser GET URL:\n{get_url}\n")
-            # ---------------------------------------------------
-            
-            headers = {"accept": "text/tsv", "content-type": "application/rqlquery+x-www-form-urlencoded"}
+            offset = 0
+            while True:
+                limit_str = f"limit({page_size},{offset})"
+                query = "&".join([genomes, limit_str, select])
+                # URL-encode the query so '+' sort prefixes become '%2B' while keeping RQL delimiters intact
+                encoded_query = urllib.parse.quote(query, safe='&()=,')
 
-            # Send the ENCODED query in the POST body
-            r = requests.post(url=base, data=encoded_query, headers=headers, stream=True) 
-            if r.encoding is None:
-                r.encoding = "utf-8"
-                
-            if not r.ok:
-                logging.warning(f"Error in API request: {r.status_code} {r.reason}\n")
-                
-            for line in r.iter_lines(decode_unicode=True):
-                yield line
+                r = None
+                for attempt in range(3):
+                    try:
+                        r = requests.post(url=base, data=encoded_query, headers=headers, stream=True, timeout=120)
+                        if r.ok:
+                            break
+                        logging.warning(
+                            f"Error in BV-BRC API request (attempt {attempt + 1}/3, offset={offset}): "
+                            f"{r.status_code} {r.reason}"
+                        )
+                    except requests.RequestException as exc:
+                        logging.warning(
+                            f"BV-BRC API request exception (attempt {attempt + 1}/3, offset={offset}): {exc}"
+                        )
+                    if attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+
+                if r is None or not r.ok:
+                    status_msg = f"{r.status_code} {r.reason}" if r is not None else "no response"
+                    raise RuntimeError(
+                        f"Failed to fetch genome features from BV-BRC API for [{gids_str}] at offset {offset}: {status_msg}"
+                    )
+
+                if r.encoding is None:
+                    r.encoding = "utf-8"
+
+                content_range = r.headers.get("Content-Range", "")
+                total_available = None
+                if "/" in content_range:
+                    try:
+                        total_available = int(content_range.rsplit("/", 1)[1].strip())
+                    except ValueError:
+                        total_available = None
+
+                data_rows = 0
+                for line_idx, line in enumerate(r.iter_lines(decode_unicode=True)):
+                    if not line:
+                        continue
+                    stripped = line.lstrip('"')
+                    if line_idx == 0 and stripped.startswith("genome_id"):
+                        continue
+                    data_rows += 1
+                    yield line
+
+                if data_rows == 0:
+                    break
+                offset += data_rows
+                if total_available is not None and offset >= total_available:
+                    break
+                if data_rows < page_size:
+                    break
 
 ##CALCULATE DIVERSITY QUOTIENT!!! GENUS/TOTAL GENOMES
 ##CALCULATE NORMALIZED NUMBER WEIGHT of NUMBER OF genomes in edge/ total number of genomes
