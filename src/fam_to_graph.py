@@ -22,8 +22,10 @@ from subprocess import Popen, PIPE, STDOUT
 import time
 import requests
 import logging
+import math
 import urllib
 import urllib.parse
+import xml.etree.ElementTree as ET
 import collections
 
 embed_info = False
@@ -3174,8 +3176,7 @@ class GraphMaker():
                     if any(curr_node_flags.get(flag) for flag in ["synteny_breakpoint", "repeat_ambiguity_fragmentation", "alternative_path", "translocation_bridge"]):
                         new_momentum = momentum
                     elif momentum_key == 'sequences' and competing_w > 0.0 and not nxt_data.get('is_scaffold_path'):
-                        overlap_genomes = {seq_to_genome.get(s) for s in actual_overlap}
-                        safe_recruit = {s for s in original_edge_threads if s in momentum or seq_to_genome.get(s) not in overlap_genomes}
+                        safe_recruit = {s for s in original_edge_threads if s in momentum or seq_to_genome.get(s) not in mom_genomes}
                         new_momentum = momentum.union(safe_recruit)
                     else:
                         new_momentum = momentum.union(original_edge_threads)
@@ -3221,33 +3222,79 @@ class GraphMaker():
         node_major_blocks = {n: set(self.pg_graph.nodes[n]['block']) for n in self.pg_graph.nodes()}
 
         # Step A: Evaluate small non-junction walks (< min_nodes_req)
+        #   - Touches strictly 1 Major Block -> absorb into that host Major Block (never create connected 'Fragment' spurs)
+        #   - Touches >= 2 Major Blocks -> leave unassigned for Step B cross-block bridge/cassette classification
+        #   - Touches 0 Major Blocks -> disconnected unplaced 'Fragment'
         for sw_nodes, sw_edges, sw_threads in small_walks:
             boundary_major = set()
-            boundary_nodes = set()
             for n in sw_nodes:
                 if node_major_blocks.get(n):
-                    boundary_major |= node_major_blocks[n]
-                    boundary_nodes.add(n)
-            # If the small walk is an internal branch or spur of a single Major Block on that block's own contigs, absorb it
-            if len(boundary_major) == 1 and len(boundary_nodes) >= 1:
+                    boundary_major |= {b for b in node_major_blocks[n] if b.startswith("Block_")}
+            if len(boundary_major) == 1:
                 host_block = next(iter(boundary_major))
-                if sw_threads & block_threads.get(host_block, set()):
-                    for u, v in sw_edges:
-                        set_undirected_edge_block(u, v, host_block)
-                    for n in sw_nodes:
-                        if not node_major_blocks.get(n):
-                            self.pg_graph.nodes[n]['block'].add(host_block)
-                            node_major_blocks[n].add(host_block)
-                    continue
-            # Otherwise mark this small non-junction walk as Fragment
-            for u, v in sw_edges:
-                if not get_undirected_edge_blocks(u, v):
-                    set_undirected_edge_block(u, v, "Fragment")
-            for n in sw_nodes:
-                if not self.pg_graph.nodes[n]['block']:
-                    self.pg_graph.nodes[n]['block'].add("Fragment")
+                for u, v in sw_edges:
+                    set_undirected_edge_block(u, v, host_block)
+                for n in sw_nodes:
+                    if not node_major_blocks.get(n):
+                        self.pg_graph.nodes[n]['block'].add(host_block)
+                        node_major_blocks[n].add(host_block)
+            elif len(boundary_major) == 0:
+                for u, v in sw_edges:
+                    if not get_undirected_edge_blocks(u, v):
+                        set_undirected_edge_block(u, v, "Fragment")
+                for n in sw_nodes:
+                    if not self.pg_graph.nodes[n]['block']:
+                        self.pg_graph.nodes[n]['block'].add("Fragment")
 
-        # Step B: Evaluate remaining unassigned edges (junctions, alternative_path bridges, cross-replicon links)
+        # Step B: Evaluate remaining unassigned edges (junctions, alternative_path bridges, cross-replicon links).
+        # A multi-block component or shared node is classified as 'Replicon Bridge' ONLY when at least one single
+        # contiguous sequence (contig walk) physically traverses >= 2 distinct Major Blocks across it.
+        seq_major_blocks = collections.defaultdict(set)
+        seq_block_support = collections.defaultdict(collections.Counter)
+        seq_total_edges = collections.Counter()
+        for u, v, d in self.pg_graph.edges(data=True):
+            for s in d.get('sequences', set()):
+                seq_total_edges[s] += 1
+            mbs = {b for b in d.get('block_set', set()) if b.startswith("Block_")}
+            if len(mbs) == 1:
+                mb = next(iter(mbs))
+                for s in d.get('sequences', set()):
+                    seq_block_support[s][mb] += 1
+        for s, blk_counts in seq_block_support.items():
+            min_res = self.ksize if seq_total_edges[s] >= (2 * self.ksize) else 1
+            for mb, cnt in blk_counts.items():
+                if cnt >= min_res:
+                    seq_major_blocks[s].add(mb)
+            if not seq_major_blocks[s] and blk_counts:
+                seq_major_blocks[s].add(blk_counts.most_common(1)[0][0])
+        for n, d in self.pg_graph.nodes(data=True):
+            mbs = {b for b in d.get('block', set()) if b.startswith("Block_")}
+            if len(mbs) == 1:
+                mb = next(iter(mbs))
+                for g_id, c_dict in d.get('features', {}).items():
+                    if g_id in ("info", "md5", "start", "end") or not isinstance(c_dict, dict):
+                        continue
+                    for s in c_dict.keys():
+                        if s not in seq_block_support:
+                            seq_major_blocks[s].add(mb)
+        bridging_sequences = {s for s, mbs in seq_major_blocks.items() if len(mbs) >= 2}
+
+        def non_bridging_major_blocks(seq_iter):
+            return {
+                b
+                for s in seq_iter
+                if s not in bridging_sequences
+                for b in seq_major_blocks.get(s, ())
+            }
+
+        def dominant_major_block(seq_iter, candidate_blocks):
+            counts = collections.Counter()
+            for s in seq_iter:
+                for b in candidate_blocks:
+                    if b in seq_major_blocks.get(s, ()):
+                        counts[b] += 1
+            return max(candidate_blocks, key=lambda b: (counts[b], -int(b.split("_")[1]) if "_" in b and b.split("_")[1].isdigit() else 0, b))
+
         unassigned_adj = collections.defaultdict(list)
         unassigned_edge_set = set()
         for u, v in undirected_pg.edges():
@@ -3285,15 +3332,35 @@ class GraphMaker():
             touched_labels = set().union(*(self.pg_graph.nodes[b]['block'] for b in boundary_nodes)) if boundary_nodes else set()
             touched_major = {lbl for lbl in touched_labels if lbl.startswith("Block_")}
             comp_threads = set().union(*(undirected_pg.edges[u, v].get(momentum_key, set()) for u, v in comp_edges))
+            comp_seqs = set().union(*(undirected_pg.edges[u, v].get('sequences', set()) for u, v in comp_edges))
 
             if len(touched_major) >= 2:
-                target_label = "Replicon Bridge"
-            elif len(touched_major) == 1 and "Fragment" not in touched_labels and len(boundary_nodes) >= 1:
-                host_block = next(iter(touched_major))
-                if comp_threads & block_threads.get(host_block, set()):
-                    target_label = host_block
+                if comp_seqs & bridging_sequences:
+                    for u, v in comp_edges:
+                        set_undirected_edge_block(u, v, "Replicon Bridge")
+                    for n in internal_nodes:
+                        self.pg_graph.nodes[n]['block'].add("Replicon Bridge")
                 else:
-                    target_label = "Fragment"
+                    # Zero sequences traverse between Major Blocks here: mark shared trans-block segments as 'Mobile Cassette',
+                    # and single-block entry/exit attachments with their sequence-supported host Major Block
+                    for u, v in comp_edges:
+                        eseqs = undirected_pg.edges[u, v].get('sequences', set())
+                        eblocks_nb = non_bridging_major_blocks(eseqs)
+                        eblk = "Mobile Cassette" if len(eblocks_nb) >= 2 else dominant_major_block(eseqs or comp_seqs, touched_major)
+                        set_undirected_edge_block(u, v, eblk)
+                    for n in internal_nodes:
+                        nseqs_int = {
+                            s
+                            for g_id, c_dict in self.pg_graph.nodes[n].get('features', {}).items()
+                            if g_id not in ("info", "md5", "start", "end") and isinstance(c_dict, dict)
+                            for s in c_dict.keys()
+                        }
+                        nblocks_nb = non_bridging_major_blocks(nseqs_int)
+                        nblk = "Mobile Cassette" if len(nblocks_nb) >= 2 else dominant_major_block(nseqs_int or comp_seqs, touched_major)
+                        self.pg_graph.nodes[n]['block'].add(nblk)
+                continue
+            elif len(touched_major) == 1 and "Fragment" not in touched_labels and len(boundary_nodes) >= 1:
+                target_label = next(iter(touched_major))
             else:
                 target_label = "Fragment"
 
@@ -3302,36 +3369,71 @@ class GraphMaker():
             for n in internal_nodes:
                 self.pg_graph.nodes[n]['block'].add(target_label)
 
-        # Step C: Any node or edge directly shared by >1 Major Block becomes 'Replicon Bridge'
+        # Step C: Resolve final block labels:
+        #   - 'Replicon Bridge' when at least one single sequence physically spans >= 2 Major Blocks across the locus
+        #   - 'Mobile Cassette' when shared across separate non-bridging replicons of >= 2 Major Blocks (trans mobility)
         has_replicon_bridge = False
+        has_mobile_cassette = False
         has_fragment = False
-
-        for u, v, d in self.pg_graph.edges(data=True):
-            blocks = d.pop('block_set', set())
-            major_only = {b for b in blocks if b.startswith("Block_")}
-            if len(major_only) > 1 or "Replicon Bridge" in blocks:
-                d['block'] = "Replicon Bridge"
-                has_replicon_bridge = True
-            elif len(major_only) == 1:
-                d['block'] = next(iter(major_only))
-            else:
-                d['block'] = "Fragment"
-                has_fragment = True
 
         for n, d in self.pg_graph.nodes(data=True):
             blocks = d.get('block', set())
             major_only = {b for b in blocks if b.startswith("Block_")}
-            if len(major_only) > 1 or "Replicon Bridge" in blocks:
+            nseqs = {
+                s
+                for g_id, c_dict in d.get('features', {}).items()
+                if g_id not in ("info", "md5", "start", "end") and isinstance(c_dict, dict)
+                for s in c_dict.keys()
+            }
+            nb_major = non_bridging_major_blocks(nseqs)
+            eff_major = major_only | nb_major
+            if "Replicon Bridge" in blocks or (len(eff_major) > 1 and (nseqs & bridging_sequences)):
                 d['block'] = "Replicon Bridge"
                 has_replicon_bridge = True
-            elif len(major_only) == 1:
-                d['block'] = next(iter(major_only))
+            elif "Mobile Cassette" in blocks or len(nb_major) >= 2 or len(major_only) > 1:
+                d['block'] = "Mobile Cassette"
+                has_mobile_cassette = True
+            elif len(eff_major) == 1:
+                d['block'] = next(iter(eff_major))
+            else:
+                d['block'] = "Fragment"
+                has_fragment = True
+
+        undir_edge_info = {}
+        for u, v, d in self.pg_graph.edges(data=True):
+            key = (u, v) if str(u) <= str(v) else (v, u)
+            entry = undir_edge_info.setdefault(key, {"blocks": set(), "seqs": set()})
+            entry["blocks"].update(d.get('block_set', set()))
+            entry["seqs"].update(d.get('sequences', set()))
+
+        for u, v, d in self.pg_graph.edges(data=True):
+            d.pop('block_set', None)
+            key = (u, v) if str(u) <= str(v) else (v, u)
+            ublocks = undir_edge_info[key]["blocks"]
+            useqs = undir_edge_info[key]["seqs"]
+            major_only = {b for b in ublocks if b.startswith("Block_")}
+            nb_major = non_bridging_major_blocks(useqs)
+            eff_major = major_only | nb_major
+            both_endpoints_cassette = (
+                self.pg_graph.nodes[u].get('block') == "Mobile Cassette"
+                and self.pg_graph.nodes[v].get('block') == "Mobile Cassette"
+            )
+            if "Replicon Bridge" in ublocks or (len(eff_major) > 1 and (useqs & bridging_sequences)):
+                d['block'] = "Replicon Bridge"
+                has_replicon_bridge = True
+            elif "Mobile Cassette" in ublocks or len(nb_major) >= 2 or len(major_only) > 1 or both_endpoints_cassette:
+                d['block'] = "Mobile Cassette"
+                has_mobile_cassette = True
+            elif len(eff_major) >= 1:
+                d['block'] = dominant_major_block(useqs, eff_major) if len(eff_major) > 1 else next(iter(eff_major))
             else:
                 d['block'] = "Fragment"
                 has_fragment = True
 
         if has_replicon_bridge and "Replicon Bridge" not in block_manifest:
             block_manifest.append("Replicon Bridge")
+        if has_mobile_cassette and "Mobile Cassette" not in block_manifest:
+            block_manifest.append("Mobile Cassette")
         if has_fragment and "Fragment" not in block_manifest:
             block_manifest.append("Fragment")
 
@@ -3819,6 +3921,319 @@ class GraphMaker():
         for rf_node in self.rf_starting_list:
             if rf_node.numFeatures() > 0:
                 self.tfs_expand_nr(None, rf_node, None, None)
+        self.resolve_separable_context_pinches()
+
+    def resolve_separable_context_pinches(self):
+        """
+        Enforces the synteny-context positional orthology invariant via zero-flow-coupling vertex fission.
+        Whenever an anchor k-mer homoplasy (such as independent frameshifts in paralogous operons) pinches
+        two topologically disjoint syntenic walks into the same node(s) such that:
+          1. At least one context unit (genome under 'genome', contig under 'contig') occupies >= 2 classes
+             at interior (>= k from contig ends) positions, AND
+          2. Boundary-coupled walk equivalence classes share zero flanking external nodes (zero crossover flow),
+        fissions the pinched vertices along their minimum-conflict ortholog classes while preserving every
+        genomic walk and registering fissioned partners in `self.pg_node_alt`.
+        """
+        if self.context not in ("genome", "contig") or self.pg_graph.number_of_nodes() == 0:
+            return 0
+
+        def ctx_of(gen_id, seq_id):
+            return gen_id if self.context == "genome" else (gen_id, seq_id)
+
+        def is_terminal_k(feat_id):
+            for step in range(self.ksize):
+                fp = feat_id + step
+                fm = feat_id - step
+                if fp >= len(self.feature_index) or self.feature_index[fp].rf_forward is None or self.feature_index[fp].rf_reverse is None:
+                    return True
+                if fm < 0 or self.feature_index[fm].rf_forward is None or self.feature_index[fm].rf_reverse is None:
+                    return True
+            return False
+
+        def partition_subgraph(H):
+            anchored = []
+            unanchored = []
+            for gen_id, contigs in self.replicon_map.items():
+                for seq_id, f_arr in contigs.items():
+                    assigned = [(idx_f, f_id, self.feature_index[f_id].pg_assignment) for idx_f, f_id in enumerate(f_arr) if self.feature_index[f_id].pg_assignment is not None]
+                    L = len(assigned)
+                    i = 0
+                    while i < L:
+                        if assigned[i][2] in H:
+                            j = i
+                            while j < L and assigned[j][2] in H:
+                                j += 1
+                            u_in = assigned[i - 1][2] if i > 0 else None
+                            u_out = assigned[j][2] if j < L else None
+                            is_int = (i >= self.ksize) and ((L - j) >= self.ksize)
+                            rec = (ctx_of(gen_id, seq_id), gen_id, seq_id, u_in, [x[1] for x in assigned[i:j]], u_out, is_int)
+                            if u_in is None and u_out is None:
+                                unanchored.append(rec)
+                            else:
+                                anchored.append(rec)
+                            i = j
+                        else:
+                            i += 1
+
+            T = len(anchored)
+            if T < 2:
+                return []
+            parent = list(range(T))
+
+            def find(x):
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            flank_owner = {}
+            for idx_t, (_, _, _, u_in, _, u_out, _) in enumerate(anchored):
+                for fl in (u_in, u_out):
+                    if fl is not None:
+                        if fl in flank_owner:
+                            ra, rb = find(idx_t), find(flank_owner[fl])
+                            if ra != rb:
+                                parent[ra] = rb
+                        else:
+                            flank_owner[fl] = idx_t
+
+            raw_classes = collections.defaultdict(list)
+            for idx_t in range(T):
+                raw_classes[find(idx_t)].append(anchored[idx_t])
+            if len(raw_classes) < 2:
+                return []
+
+            # Minimum-fission ortholog coloring: coalesce non-conflicting classes (e.g. allelic flank bubbles)
+            ordered = sorted(raw_classes.values(), key=lambda tl: (-len(tl), min(t[2] for t in tl)))
+            merged = []
+            for tl in ordered:
+                t_ctx = {t[0] for t in tl}
+                t_int = {t[0] for t in tl if t[6]}
+                placed = False
+                for entry in merged:
+                    if not (entry[1] & t_ctx):
+                        entry[0].extend(tl)
+                        entry[1].update(t_ctx)
+                        entry[2].update(t_int)
+                        placed = True
+                        break
+                if not placed:
+                    merged.append([list(tl), set(t_ctx), set(t_int)])
+
+            if len(merged) < 2:
+                return []
+            int_counts = collections.Counter(c for _, _, ic in merged for c in ic)
+            if not any(cnt >= 2 for cnt in int_counts.values()):
+                return []
+
+            for rec in unanchored:
+                placed = False
+                for entry in merged:
+                    if rec[0] not in entry[1]:
+                        entry[0].append(rec)
+                        entry[1].add(rec[0])
+                        placed = True
+                        break
+                if not placed:
+                    merged[0][0].append(rec)
+                    merged[0][1].add(rec[0])
+
+            return [m[0] for m in merged]
+
+        total_fissioned_loci = 0
+        total_minted_nodes = 0
+
+        for _pass in range(3):
+            ctx_fam_counts = collections.Counter()
+            node_ctx_counts = collections.defaultdict(collections.Counter)
+            node_fam = {}
+            for n, d in self.pg_graph.nodes(data=True):
+                for g_id, c_dict in d.get("features", {}).items():
+                    if g_id in ("info", "md5", "start", "end") or not isinstance(c_dict, dict):
+                        continue
+                    for s_id, f_list in c_dict.items():
+                        ck = ctx_of(g_id, s_id)
+                        node_ctx_counts[n][ck] += len(f_list)
+                        for f_id in f_list:
+                            fam = self.feature_index[f_id].group_id
+                            if fam:
+                                node_fam[n] = fam
+                                ctx_fam_counts[(ck, fam)] += 1
+
+            viol_nodes = {n for n, cc in node_ctx_counts.items() if any(cnt >= 2 for cnt in cc.values())}
+            if not viol_nodes:
+                break
+
+            amb_nodes = set(viol_nodes)
+            for n, cc in node_ctx_counts.items():
+                fam = node_fam.get(n)
+                if fam and sum(1 for ck in cc if ctx_fam_counts[(ck, fam)] >= 2) >= 2:
+                    amb_nodes.add(n)
+
+            ug_adj = {u: (set(self.pg_graph.predecessors(u)) | set(self.pg_graph.successors(u))) for u in self.pg_graph.nodes()}
+            seen_viol = set()
+            base_comps = []
+            for u in sorted(viol_nodes):
+                if u in seen_viol:
+                    continue
+                comp = set()
+                q = collections.deque([u])
+                seen_viol.add(u)
+                while q:
+                    cur = q.popleft()
+                    comp.add(cur)
+                    for nb in ug_adj.get(cur, ()):
+                        if nb in viol_nodes and nb not in seen_viol:
+                            seen_viol.add(nb)
+                            q.append(nb)
+                base_comps.append(comp)
+
+            claimed = set()
+            fissions_this_pass = []
+            for H0 in base_comps:
+                if H0 & claimed:
+                    continue
+                H = set(H0)
+                classes = []
+                for _step in range(self.ksize):
+                    classes = partition_subgraph(H)
+                    if classes:
+                        break
+                    nxt = {nb for u in H for nb in ug_adj.get(u, ()) if nb in amb_nodes and nb not in H and nb not in claimed}
+                    if not nxt:
+                        break
+                    H.update(nxt)
+                if classes:
+                    claimed.update(H)
+                    fissions_this_pass.append((H, classes))
+
+            if not fissions_this_pass:
+                break
+
+            all_affected_pgs = set()
+            for H, classes in fissions_this_pass:
+                feat_to_locus = {}
+                for loc_idx, tl in enumerate(classes):
+                    for _, _, _, _, f_slice, _, _ in tl:
+                        for f_id in f_slice:
+                            feat_to_locus[f_id] = loc_idx
+
+                node_locus_feats = collections.defaultdict(lambda: collections.defaultdict(list))
+                for v in H:
+                    for g_id, c_dict in self.pg_graph.nodes[v].get("features", {}).items():
+                        if g_id in ("info", "md5", "start", "end") or not isinstance(c_dict, dict):
+                            continue
+                        for s_id, f_list in c_dict.items():
+                            for f_id in f_list:
+                                node_locus_feats[v][feat_to_locus.get(f_id, 0)].append((g_id, s_id, f_id))
+
+                split_nodes = [v for v in sorted(H) if len(node_locus_feats[v]) >= 2]
+                if not split_nodes:
+                    continue
+                total_fissioned_loci += 1
+                split_set = set(split_nodes)
+
+                # Remove incident edges before re-inducing walk edges
+                incident_edges = [
+                    (u, w)
+                    for u, w in self.pg_graph.edges()
+                    if u in split_set or w in split_set
+                ]
+                for u, w in incident_edges:
+                    self.pg_graph.remove_edge(u, w)
+
+                for v in split_nodes:
+                    loci_items = sorted(node_locus_feats[v].items(), key=lambda kv: (-len(kv[1]), kv[0]))
+                    partner_pgs = []
+                    for rank_i, (_, triples) in enumerate(loci_items):
+                        if rank_i == 0:
+                            target_pg = v
+                        else:
+                            target_pg = self.num_pg_nodes
+                            self.num_pg_nodes += 1
+                            self.alt_counter += 1
+                            total_minted_nodes += 1
+                            self.pg_graph.add_node(target_pg)
+                        partner_pgs.append(target_pg)
+                        all_affected_pgs.add(target_pg)
+
+                        new_fmap = {}
+                        if embed_info:
+                            new_fmap["info"] = {}
+                        strands_set = set()
+                        by_gen_seq = collections.defaultdict(lambda: collections.defaultdict(list))
+                        for g_id, s_id, f_id in triples:
+                            self.feature_index[f_id].pg_assignment = target_pg
+                            new_fmap.setdefault(g_id, {}).setdefault(s_id, []).append(f_id)
+                            by_gen_seq[g_id][s_id].append(f_id)
+                            if embed_info:
+                                fo = self.feature_index[f_id]
+                                new_fmap["info"].setdefault(g_id, {}).setdefault(s_id, []).append(
+                                    {"md5": fo.md5, "start": fo.start, "end": fo.end}
+                                )
+                            strands_set.add(self.get_relative_strand(f_id))
+
+                        first_f = triples[0][2]
+                        nd = self.pg_graph.nodes[target_pg]
+                        nd.clear()
+                        nd["label"] = str(self.feature_index[first_f].group_num)
+                        nd["features"] = new_fmap
+                        nd["strands"] = strands_set
+                        if len(strands_set) > 1:
+                            nd["inverted_block"] = True
+
+                        # Preserve exact residual conflict semantics if multiple occurrences remain within the same locus
+                        for g_id, s_map in by_gen_seq.items():
+                            if any(len(fl) > 1 for fl in s_map.values()):
+                                nd["repeat_ambiguity"] = True
+                            if self.context == "genome" and len(s_map) > 1:
+                                all_f_g = [f_id for fl in s_map.values() for f_id in fl]
+                                if all(is_terminal_k(f_id) for f_id in all_f_g):
+                                    nd["assembly_repeat_break"] = True
+                                else:
+                                    nd["synteny_breakpoint"] = True
+
+                    self.storeAlternates(set(partner_pgs))
+
+            if all_affected_pgs:
+                for gen_id, contigs in self.replicon_map.items():
+                    for seq_id, f_arr in contigs.items():
+                        is_rc = (self.contig_polarity.get((gen_id, seq_id), 0) == 1)
+                        prev_f = None
+                        for cur_f in f_arr:
+                            if self.feature_index[cur_f].pg_assignment is None:
+                                continue
+                            if prev_f is not None:
+                                prev_pg = self.feature_index[prev_f].pg_assignment
+                                cur_pg = self.feature_index[cur_f].pg_assignment
+                                if prev_pg in all_affected_pgs or cur_pg in all_affected_pgs:
+                                    if (prev_f > cur_f) ^ is_rc:
+                                        u_pg, v_pg = cur_pg, prev_pg
+                                        e_strand = self.get_relative_strand(prev_f)
+                                    else:
+                                        u_pg, v_pg = prev_pg, cur_pg
+                                        e_strand = self.get_relative_strand(cur_f)
+                                    self.construct_pg_edge(u_pg, v_pg, gen_id, seq_id, strand=e_strand)
+                            prev_f = cur_f
+
+        if total_fissioned_loci > 0:
+            # Recompute edge co-occurrence similarity_matrix cleanly from the fissioned PG-graph
+            self.similarity_matrix = collections.defaultdict(lambda: collections.defaultdict(int))
+            ent_key = "genomes" if self.context == "genome" else "sequences"
+            for _, _, ed in self.pg_graph.edges(data=True):
+                ents = list(ed.get(ent_key, ()))
+                for ia in range(len(ents)):
+                    ka = ents[ia]
+                    for ib in range(ia + 1, len(ents)):
+                        kb = ents[ib]
+                        if ka != kb:
+                            self.similarity_matrix[ka][kb] += 1
+                            self.similarity_matrix[kb][ka] += 1
+            logging.warning(
+                f"Syntenic Flow Fission: Unzipped {total_fissioned_loci} zero-crossover paralog pinch loci "
+                f"(+{total_minted_nodes} split ortholog nodes)."
+            )
+        return total_fissioned_loci
 
     def rfNodeToMaxAlignArea(self, rf_target_id, node_bundle=None, start_tuple=False):
         cur_weights=[]
@@ -4051,13 +4466,663 @@ class GraphMaker():
                         c_d = set(str(d.get(csv_attr, '')).split(',')) - {''}
                         if c_ex or c_d:
                             existing[csv_attr] = ','.join(sorted(c_ex | c_d))
+                existing['flow_targets'] = set(existing.get('flow_targets', set())) | {str(v)}
                 
             else:
                 # Add new edge (make a copy of the dictionary to avoid mutating original)
                 attr_dict = {k: set(v) if isinstance(v, set) else v for k, v in d.items()}
+                attr_dict['flow_targets'] = {str(v)}
                 undirected.add_edge(u, v, **attr_dict)
                 
         return undirected
+
+    def build_decoupled_layout_graph(self, full_graph, max_local_hops=12):
+        """
+        Constructs a temporary spring-decoupled layout copy of `full_graph` for `gexf_layout.jar`
+        (Yifan Hu Multilevel + ForceAtlas2):
+          1. Assigns each `Replicon Bridge` component to its highest-support Home Major Block,
+             detaches secondary Major Block attachments, and splices temporary virtual continuity
+             edges across detached flanking anchors so circular replicon backbones stay closed.
+          2. Decouples long-range (> `max_local_hops`) intra-block short-circuit chords
+             (rearrangement jumps, breakpoint junctions, dispersed repeat detours) while
+             protecting connectivity via a Maximum-Weight Backbone Spanning Forest.
+          3. Gently boosts consensus non-bubble backbone edge weights relative to bubble branches
+             for ForceAtlas2 local spacing polish without compressing local neighborhoods.
+        Returns `(layout_graph, num_cross_removed, num_chords_removed, num_virtual_splices)`.
+        """
+        is_directed = full_graph.is_directed()
+        layout_g = nx.DiGraph() if is_directed else nx.Graph()
+        for n, d in full_graph.nodes(data=True):
+            layout_g.add_node(n, **dict(d))
+
+        def parse_csv(val):
+            if not val or val in ("None", "False", "false", "0"):
+                return set()
+            if isinstance(val, (set, list, tuple)):
+                return {str(x).strip() for x in val if str(x).strip()}
+            return {x.strip() for x in str(val).split(",") if x.strip()}
+
+        short_circuit_flags = (
+            "inter_contig_rearrangement",
+            "intra_contig_rearrangement",
+            "bridge_junction",
+            "translocation_bridge",
+            "breakpoint_junction",
+            "repeat_ambiguity_detour",
+            "repeat_fragmentation_junction",
+        )
+
+        node_block = {
+            n: str(d.get("block", "Fragment")).strip() or "Fragment"
+            for n, d in full_graph.nodes(data=True)
+        }
+        block_sizes = collections.Counter(node_block.values())
+
+        edge_records = []
+        adj_all = collections.defaultdict(list)
+        for idx_e, (u, v, d) in enumerate(full_graph.edges(data=True)):
+            w = float(d.get("weight", 1.0) or 0.0)
+            seqs = parse_csv(d.get("sequences", ""))
+            is_sc = any(str(d.get(k, "")).lower() == "true" for k in short_circuit_flags)
+            rec = {
+                "idx": idx_e,
+                "u": u,
+                "v": v,
+                "weight": w,
+                "seqs": seqs,
+                "is_sc": is_sc,
+                "attr": dict(d),
+            }
+            edge_records.append(rec)
+            adj_all[u].append((v, rec))
+            adj_all[v].append((u, rec))
+
+        # 1. Assign any non-Major-Block components (Replicon Bridge, Mobile Cassette, etc.) that touch Major Blocks
+        #    to a single Home Major Block + splice virtual continuity edges, guaranteeing strict inter-block decoupling
+        rb_nodes = {n for n, b in node_block.items() if not b.startswith("Block_")}
+        rb_visited = set()
+        rb_home_block = {}
+        removed_indices = set()
+        virtual_splices = []
+
+        for start_rb in sorted(rb_nodes, key=str):
+            if start_rb in rb_visited:
+                continue
+            comp = set()
+            q = collections.deque([start_rb])
+            rb_visited.add(start_rb)
+            while q:
+                cur = q.popleft()
+                comp.add(cur)
+                for nbr, _ in adj_all[cur]:
+                    if nbr in rb_nodes and nbr not in rb_visited:
+                        rb_visited.add(nbr)
+                        q.append(nbr)
+
+            blk_support = collections.defaultdict(float)
+            blk_flanks = collections.defaultdict(lambda: collections.defaultdict(set))
+            for cn in comp:
+                for nbr, rec in adj_all[cn]:
+                    if nbr in comp:
+                        continue
+                    nblk = node_block.get(nbr, "")
+                    if nblk.startswith("Block_"):
+                        blk_support[nblk] += rec["weight"]
+                        blk_flanks[nblk][nbr].update(rec["seqs"])
+
+            if not blk_support:
+                continue
+
+            home_blk = max(blk_support.keys(), key=lambda b: (blk_support[b], block_sizes[b], b))
+            for cn in comp:
+                rb_home_block[cn] = home_blk
+
+            for oblk, flank_map in blk_flanks.items():
+                if oblk == home_blk:
+                    continue
+                for cn in comp:
+                    for nbr, rec in adj_all[cn]:
+                        if node_block.get(nbr) == oblk:
+                            removed_indices.add(rec["idx"])
+
+                flank_nodes = sorted(flank_map.keys(), key=str)
+                if len(flank_nodes) >= 2:
+                    pairs = []
+                    for i in range(len(flank_nodes)):
+                        for j in range(i + 1, len(flank_nodes)):
+                            u_f, v_f = flank_nodes[i], flank_nodes[j]
+                            shared = len(flank_map[u_f] & flank_map[v_f])
+                            if shared > 0:
+                                pairs.append((shared, str(u_f), str(v_f), u_f, v_f))
+                    pairs.sort(reverse=True)
+                    uf_flank = {fn: fn for fn in flank_nodes}
+
+                    def find_flank(x):
+                        while uf_flank[x] != x:
+                            uf_flank[x] = uf_flank[uf_flank[x]]
+                            x = uf_flank[x]
+                        return x
+
+                    for shared, _, _, u_f, v_f in pairs:
+                        ru, rv = find_flank(u_f), find_flank(v_f)
+                        if ru != rv:
+                            uf_flank[ru] = rv
+                            virtual_splices.append((u_f, v_f))
+
+        def eff_block(nid):
+            return rb_home_block.get(nid, node_block.get(nid, "Fragment"))
+
+        for rec in edge_records:
+            if rec["idx"] in removed_indices:
+                continue
+            bu = eff_block(rec["u"])
+            bv = eff_block(rec["v"])
+            if bu.startswith("Block_") and bv.startswith("Block_") and bu != bv:
+                removed_indices.add(rec["idx"])
+
+        num_cross_removed = len(removed_indices)
+
+        # 2. Intra-block long-range (> max_local_hops) short-circuit chord decoupling
+        remaining = [rec for rec in edge_records if rec["idx"] not in removed_indices]
+        parent = {n: n for n in full_graph.nodes()}
+
+        def find_node(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        backbone_adj = collections.defaultdict(set)
+        for u_s, v_s in virtual_splices:
+            ru, rv = find_node(u_s), find_node(v_s)
+            if ru != rv:
+                parent[ru] = rv
+            backbone_adj[u_s].add(v_s)
+            backbone_adj[v_s].add(u_s)
+
+        sorted_mst = sorted(remaining, key=lambda r: (0 if r["is_sc"] else 1, r["weight"]), reverse=True)
+        candidate_chords = []
+        for rec in sorted_mst:
+            ru, rv = find_node(rec["u"]), find_node(rec["v"])
+            if ru != rv:
+                parent[ru] = rv
+                backbone_adj[rec["u"]].add(rec["v"])
+                backbone_adj[rec["v"]].add(rec["u"])
+            elif rec["is_sc"]:
+                candidate_chords.append(rec)
+            else:
+                backbone_adj[rec["u"]].add(rec["v"])
+                backbone_adj[rec["v"]].add(rec["u"])
+
+        def within_hops(src, dst, limit_hops):
+            if src == dst:
+                return True
+            seen = {src}
+            q = collections.deque([(src, 0)])
+            while q:
+                cur, dist = q.popleft()
+                if dist >= limit_hops:
+                    continue
+                for nb in backbone_adj[cur]:
+                    if nb == dst:
+                        return True
+                    if nb not in seen:
+                        seen.add(nb)
+                        q.append((nb, dist + 1))
+            return False
+
+        num_chords_removed = 0
+        for rec in candidate_chords:
+            if not within_hops(rec["u"], rec["v"], max_local_hops):
+                removed_indices.add(rec["idx"])
+                num_chords_removed += 1
+            else:
+                backbone_adj[rec["u"]].add(rec["v"])
+                backbone_adj[rec["v"]].add(rec["u"])
+
+        # 3. Populate layout_g with gentle backbone vs. bubble weight contrast for ForceAtlas2 stages
+        for rec in edge_records:
+            if rec["idx"] in removed_indices:
+                continue
+            ed = dict(rec["attr"])
+            w = rec["weight"]
+            is_bubble = (
+                str(ed.get("is_superbubble", "")).lower() == "true"
+                or str(ed.get("alternative_path", "")).lower() == "true"
+            )
+            ed["weight"] = (1.0 + 3.0 * (w * w)) if (not is_bubble and not rec["is_sc"]) else max(0.15, 0.5 * w)
+            layout_g.add_edge(rec["u"], rec["v"], **ed)
+
+        for u_s, v_s in virtual_splices:
+            if not layout_g.has_edge(u_s, v_s):
+                layout_g.add_edge(u_s, v_s, weight=4.0)
+
+        return layout_g, num_cross_removed, num_chords_removed, len(virtual_splices)
+
+    def reconcile_decoupled_layout_gexf(self, full_graph, layout_graph, laid_out_gexf_str):
+        """
+        Transfers Yifan Hu Multilevel + ForceAtlas2 coordinates from `laid_out_gexf_str` onto
+        the complete intact `full_graph`:
+          1. Separates decoupled major replicon components into a clean non-overlapping layout.
+          2. Applies closed-form 2D Orthogonal Procrustes (rigid rotation + reflection) per
+             major replicon component around its centroid so cross-replicon attachment points
+             face each other directly across the inter-replicon channel.
+          3. Docks small unplaced Fragment components neatly below the major replicons.
+          4. Restores 100% of `full_graph`'s original edges, weights, and attributes while
+             removing any temporary virtual continuity splice edges.
+        """
+        gexf_ns = "http://www.gexf.net/1.2draft"
+        viz_ns = "http://www.gexf.net/1.2draft/viz"
+        ET.register_namespace("", gexf_ns)
+        ET.register_namespace("viz", viz_ns)
+        ET.register_namespace("xsi", "http://www.w3.org/2001/XMLSchema-instance")
+        ns = {"g": gexf_ns, "viz": viz_ns}
+
+        root = ET.fromstring(laid_out_gexf_str)
+
+        raw_pos = {}
+        for n_el in root.findall(".//g:node", ns):
+            nid = str(n_el.attrib["id"])
+            pos_el = n_el.find("viz:position", ns)
+            if pos_el is not None:
+                raw_pos[nid] = [
+                    float(pos_el.attrib.get("x", "0.0")),
+                    float(pos_el.attrib.get("y", "0.0")),
+                    float(pos_el.attrib.get("z", "0.0")),
+                ]
+
+        if not raw_pos:
+            return laid_out_gexf_str
+
+        # Connected components in the decoupled layout_graph
+        undir_layout = layout_graph.to_undirected() if layout_graph.is_directed() else layout_graph
+        comps = []
+        comp_of = {}
+        for comp_set in nx.connected_components(undir_layout):
+            c_list = [str(n) for n in comp_set if str(n) in raw_pos]
+            if not c_list:
+                continue
+            cid = len(comps)
+            for nid in c_list:
+                comp_of[nid] = cid
+            comps.append(c_list)
+
+        aligned_pos = {k: list(v) for k, v in raw_pos.items()}
+        total_nodes = len(raw_pos)
+
+        if total_nodes >= 30 and len(comps) >= 2:
+            major_thresh = max(35, int(0.03 * total_nodes))
+            major_cids = sorted(
+                [cid for cid, cn in enumerate(comps) if len(cn) >= major_thresh],
+                key=lambda c: (-len(comps[c]), c),
+            )
+            if not major_cids:
+                largest_cid = max(range(len(comps)), key=lambda c: len(comps[c]))
+                major_cids = [largest_cid]
+            major_set = set(major_cids)
+            frag_cids = sorted(
+                [cid for cid in range(len(comps)) if cid not in major_set],
+                key=lambda c: (-len(comps[c]), c),
+            )
+
+            comp_center = {}
+            comp_radius = {}
+            comp_span = {}
+            for cid, cn in enumerate(comps):
+                xs = sorted(raw_pos[n][0] for n in cn)
+                ys = sorted(raw_pos[n][1] for n in cn)
+                cx = sum(xs) / len(xs)
+                cy = sum(ys) / len(ys)
+                comp_center[cid] = [cx, cy]
+                rads = sorted(math.hypot(raw_pos[n][0] - cx, raw_pos[n][1] - cy) for n in cn)
+                comp_radius[cid] = max(60.0, rads[min(len(rads) - 1, int(len(rads) * 0.99))] if rads else 60.0)
+                q01_x, q99_x = xs[int(0.01 * (len(xs) - 1))], xs[int(0.99 * (len(xs) - 1))]
+                q01_y, q99_y = ys[int(0.01 * (len(ys) - 1))], ys[int(0.99 * (len(ys) - 1))]
+                comp_span[cid] = max(120.0, 0.5 * ((q99_x - q01_x) + (q99_y - q01_y)))
+
+            # 1. Initial grid placement of major replicon components along target axes for Procrustes orientation
+            target_center = {}
+            num_major = len(major_cids)
+            ncols = 1 if num_major == 1 else (2 if num_major == 2 else int(math.ceil(math.sqrt(num_major))))
+            nrows = int(math.ceil(float(num_major) / ncols))
+            if num_major == 1:
+                target_center[major_cids[0]] = [0.0, 0.0]
+            else:
+                col_max_r = [0.0] * ncols
+                row_max_r = [0.0] * nrows
+                for idx_m, cid in enumerate(major_cids):
+                    r_idx, c_idx = divmod(idx_m, ncols)
+                    col_max_r[c_idx] = max(col_max_r[c_idx], comp_radius[cid])
+                    row_max_r[r_idx] = max(row_max_r[r_idx], comp_radius[cid])
+                init_gap = max(200.0, 0.06 * max(comp_radius[c] for c in major_cids))
+                col_x = [0.0] * ncols
+                for c_idx in range(1, ncols):
+                    col_x[c_idx] = col_x[c_idx - 1] + col_max_r[c_idx - 1] + init_gap + col_max_r[c_idx]
+                row_y = [0.0] * nrows
+                for r_idx in range(1, nrows):
+                    row_y[r_idx] = row_y[r_idx - 1] - (row_max_r[r_idx - 1] + init_gap + row_max_r[r_idx])
+                for idx_m, cid in enumerate(major_cids):
+                    r_idx, c_idx = divmod(idx_m, ncols)
+                    target_center[cid] = [col_x[c_idx], row_y[r_idx]]
+
+            for cid in major_cids:
+                dx = target_center[cid][0] - comp_center[cid][0]
+                dy = target_center[cid][1] - comp_center[cid][1]
+                for nid in comps[cid]:
+                    aligned_pos[nid][0] += dx
+                    aligned_pos[nid][1] += dy
+                comp_center[cid] = list(target_center[cid])
+
+            # 2. Closed-form 2D Orthogonal Procrustes rotation + reflection per major component
+            cross_comp_edges = []
+            for u, v, d in full_graph.edges(data=True):
+                su, sv = str(u), str(v)
+                cu, cv = comp_of.get(su), comp_of.get(sv)
+                if cu is not None and cv is not None and cu != cv and cu in major_set and cv in major_set:
+                    cross_comp_edges.append((su, sv, max(0.1, float(d.get("weight", 1.0) or 0.1))))
+
+            anchored_major = set()
+            if num_major >= 2 and cross_comp_edges:
+                for _ in range(5):
+                    for cid in major_cids:
+                        cx, cy = comp_center[cid]
+                        anchors = []
+                        for su, sv, w in cross_comp_edges:
+                            cu, cv = comp_of[su], comp_of[sv]
+                            if cu == cid:
+                                anchors.append((
+                                    aligned_pos[su][0] - cx,
+                                    aligned_pos[su][1] - cy,
+                                    aligned_pos[sv][0] - cx,
+                                    aligned_pos[sv][1] - cy,
+                                    w,
+                                ))
+                            elif cv == cid:
+                                anchors.append((
+                                    aligned_pos[sv][0] - cx,
+                                    aligned_pos[sv][1] - cy,
+                                    aligned_pos[su][0] - cx,
+                                    aligned_pos[su][1] - cy,
+                                    w,
+                                ))
+                        if not anchors:
+                            continue
+                        anchored_major.add(cid)
+                        best_score = -1e30
+                        best_mirror = 1
+                        best_theta = 0.0
+                        for mirror in (1, -1):
+                            a_sum = sum(w * (lx * tx + (mirror * ly) * ty) for lx, ly, tx, ty, w in anchors)
+                            b_sum = sum(w * (-(mirror * ly) * tx + lx * ty) for lx, ly, tx, ty, w in anchors)
+                            theta = math.atan2(b_sum, a_sum)
+                            score = a_sum * math.cos(theta) + b_sum * math.sin(theta)
+                            if score > best_score:
+                                best_score = score
+                                best_mirror = mirror
+                                best_theta = theta
+                        cos_t = math.cos(best_theta)
+                        sin_t = math.sin(best_theta)
+                        for nid in comps[cid]:
+                            lx = aligned_pos[nid][0] - cx
+                            ly = best_mirror * (aligned_pos[nid][1] - cy)
+                            aligned_pos[nid][0] = cx + cos_t * lx - sin_t * ly
+                            aligned_pos[nid][1] = cy + sin_t * lx + cos_t * ly
+
+            # Orient any un-anchored side-by-side major replicon with its principal axis vertical for compact nesting
+            if num_major >= 2:
+                for cid in major_cids:
+                    if cid in anchored_major or len(comps[cid]) < 10:
+                        continue
+                    cx, cy = comp_center[cid]
+                    sxx = sum((aligned_pos[n][0] - cx) ** 2 for n in comps[cid])
+                    syy = sum((aligned_pos[n][1] - cy) ** 2 for n in comps[cid])
+                    sxy = sum((aligned_pos[n][0] - cx) * (aligned_pos[n][1] - cy) for n in comps[cid])
+                    pca_angle = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
+                    rot_to_vert = (0.5 * math.pi) - pca_angle
+                    cos_v, sin_v = math.cos(rot_to_vert), math.sin(rot_to_vert)
+                    for nid in comps[cid]:
+                        lx = aligned_pos[nid][0] - cx
+                        ly = aligned_pos[nid][1] - cy
+                        aligned_pos[nid][0] = cx + cos_v * lx - sin_v * ly
+                        aligned_pos[nid][1] = cy + sin_v * lx + cos_v * ly
+
+            # 2b. Post-rotation silhouette contour nesting: close empty bounding-circle air across Y/X scanline bands
+            if num_major >= 2:
+                sorted_spans = sorted(comp_span[c] for c in major_cids)
+                ref_span = sorted_spans[len(sorted_spans) // 2]
+                channel_margin = max(180.0, 0.055 * ref_span)
+                band_size = max(60.0, 0.45 * channel_margin)
+
+                def horizontal_contour_dx(left_nids, right_nids):
+                    left_bins = {}
+                    for ln in left_nids:
+                        b = int(math.floor(aligned_pos[ln][1] / band_size))
+                        xv = aligned_pos[ln][0]
+                        if b not in left_bins or xv > left_bins[b]:
+                            left_bins[b] = xv
+                    req_dx = None
+                    for rn in right_nids:
+                        rx, ry = aligned_pos[rn][0], aligned_pos[rn][1]
+                        b = int(math.floor(ry / band_size))
+                        nbr_max = None
+                        for nb in (b - 1, b, b + 1):
+                            if nb in left_bins:
+                                v = left_bins[nb]
+                                if nbr_max is None or v > nbr_max:
+                                    nbr_max = v
+                        if nbr_max is not None:
+                            cand = (nbr_max + channel_margin) - rx
+                            if req_dx is None or cand > req_dx:
+                                req_dx = cand
+                    if req_dx is None:
+                        max_lx = max(aligned_pos[n][0] for n in left_nids)
+                        min_rx = min(aligned_pos[n][0] for n in right_nids)
+                        req_dx = (max_lx + channel_margin) - min_rx
+                    return req_dx
+
+                def vertical_contour_dy(upper_nids, lower_nids):
+                    upper_bins = {}
+                    for un in upper_nids:
+                        b = int(math.floor(aligned_pos[un][0] / band_size))
+                        yv = aligned_pos[un][1]
+                        if b not in upper_bins or yv < upper_bins[b]:
+                            upper_bins[b] = yv
+                    req_dy = None
+                    for ln in lower_nids:
+                        lx, ly = aligned_pos[ln][0], aligned_pos[ln][1]
+                        b = int(math.floor(lx / band_size))
+                        nbr_min = None
+                        for nb in (b - 1, b, b + 1):
+                            if nb in upper_bins:
+                                v = upper_bins[nb]
+                                if nbr_min is None or v < nbr_min:
+                                    nbr_min = v
+                        if nbr_min is not None:
+                            # Require ly + dy <= nbr_min - channel_margin => dy <= (nbr_min - channel_margin) - ly
+                            cand = (nbr_min - channel_margin) - ly
+                            if req_dy is None or cand < req_dy:
+                                req_dy = cand
+                    if req_dy is None:
+                        min_uy = min(aligned_pos[n][1] for n in upper_nids)
+                        max_ly = max(aligned_pos[n][1] for n in lower_nids)
+                        req_dy = (min_uy - channel_margin) - max_ly
+                    return req_dy
+
+                grid_rows = []
+                for r_idx in range(nrows):
+                    row_cids = [
+                        major_cids[r_idx * ncols + c_idx]
+                        for c_idx in range(ncols)
+                        if (r_idx * ncols + c_idx) < num_major
+                    ]
+                    if not row_cids:
+                        continue
+                    # Reset row vertical centroids to y = 0 before horizontal nesting within the row
+                    for cid in row_cids:
+                        cy_now = sum(aligned_pos[n][1] for n in comps[cid]) / len(comps[cid])
+                        for nid in comps[cid]:
+                            aligned_pos[nid][1] -= cy_now
+                        comp_center[cid][1] = 0.0
+                    first_cx = sum(aligned_pos[n][0] for n in comps[row_cids[0]]) / len(comps[row_cids[0]])
+                    for nid in comps[row_cids[0]]:
+                        aligned_pos[nid][0] -= first_cx
+                    comp_center[row_cids[0]][0] = 0.0
+
+                    accum_row_nodes = list(comps[row_cids[0]])
+                    for cid in row_cids[1:]:
+                        dx_nest = horizontal_contour_dx(accum_row_nodes, comps[cid])
+                        for nid in comps[cid]:
+                            aligned_pos[nid][0] += dx_nest
+                        comp_center[cid][0] += dx_nest
+                        accum_row_nodes.extend(comps[cid])
+                    grid_rows.append((row_cids, accum_row_nodes))
+
+                if len(grid_rows) >= 2:
+                    # Center each row horizontally around row 0's midpoint and nest vertically
+                    r0_xs = [aligned_pos[n][0] for n in grid_rows[0][1]]
+                    r0_mid_x = 0.5 * (min(r0_xs) + max(r0_xs))
+                    accum_upper_nodes = list(grid_rows[0][1])
+                    for row_cids, row_nodes in grid_rows[1:]:
+                        r_xs = [aligned_pos[n][0] for n in row_nodes]
+                        dx_align = r0_mid_x - 0.5 * (min(r_xs) + max(r_xs))
+                        for nid in row_nodes:
+                            aligned_pos[nid][0] += dx_align
+                        dy_nest = vertical_contour_dy(accum_upper_nodes, row_nodes)
+                        for nid in row_nodes:
+                            aligned_pos[nid][1] += dy_nest
+                        for cid in row_cids:
+                            comp_center[cid][0] += dx_align
+                            comp_center[cid][1] += dy_nest
+                        accum_upper_nodes.extend(row_nodes)
+
+            # 3. Dock small unplaced Fragment components in compact tight-AABB shelves below the major replicons
+            if frag_cids:
+                span_x_min = min(aligned_pos[n][0] for cid in major_cids for n in comps[cid])
+                span_x_max = max(aligned_pos[n][0] for cid in major_cids for n in comps[cid])
+                span_y_min = min(aligned_pos[n][1] for cid in major_cids for n in comps[cid])
+                span_y_max = max(aligned_pos[n][1] for cid in major_cids for n in comps[cid])
+                major_w = max(1500.0, span_x_max - span_x_min)
+                major_h = max(1500.0, span_y_max - span_y_min)
+
+                frag_boxes = []
+                for cid in frag_cids:
+                    fxs = [raw_pos[n][0] for n in comps[cid]]
+                    fys = [raw_pos[n][1] for n in comps[cid]]
+                    xmin_f, xmax_f = min(fxs), max(fxs)
+                    ymin_f, ymax_f = min(fys), max(fys)
+                    frag_boxes.append((
+                        max(15.0, ymax_f - ymin_f),
+                        max(15.0, xmax_f - xmin_f),
+                        cid,
+                        xmin_f,
+                        ymax_f,
+                    ))
+                # Sort tallest shelves first so multi-hundred fragment draft strips pack uniformly
+                frag_boxes.sort(key=lambda item: (-item[0], -item[1], item[2]))
+
+                top_gap = max(160.0, 0.045 * major_h)
+                pad_x = max(35.0, 0.008 * major_w)
+                pad_y = max(35.0, 0.008 * major_h)
+                cur_x = span_x_min
+                cur_top_y = span_y_min - top_gap
+                shelf_h = 0.0
+
+                for fh, fw, cid, xmin_f, ymax_f in frag_boxes:
+                    if cur_x > span_x_min and (cur_x + fw) > (span_x_min + major_w):
+                        cur_x = span_x_min
+                        cur_top_y -= (shelf_h + pad_y)
+                        shelf_h = 0.0
+                    dx = cur_x - xmin_f
+                    dy = cur_top_y - ymax_f
+                    for nid in comps[cid]:
+                        aligned_pos[nid][0] = raw_pos[nid][0] + dx
+                        aligned_pos[nid][1] = raw_pos[nid][1] + dy
+                    cur_x += fw + pad_x
+                    shelf_h = max(shelf_h, fh)
+
+        # 4. Write aligned positions onto XML nodes
+        for n_el in root.findall(".//g:node", ns):
+            nid = str(n_el.attrib["id"])
+            if nid not in aligned_pos:
+                continue
+            pos_el = n_el.find("viz:position", ns)
+            if pos_el is None:
+                pos_el = ET.SubElement(n_el, f"{{{viz_ns}}}position")
+            x_val, y_val, z_val = aligned_pos[nid]
+            pos_el.attrib["x"] = f"{x_val:.4f}"
+            pos_el.attrib["y"] = f"{y_val:.4f}"
+            pos_el.attrib["z"] = f"{z_val:.4f}"
+
+        # 5. Restore complete original edge set, weights, and attributes from full_graph
+        graph_el = root.find("g:graph", ns)
+        edge_attrs_el = graph_el.find('g:attributes[@class="edge"]', ns) if graph_el is not None else None
+        if graph_el is not None and edge_attrs_el is None:
+            edge_attrs_el = ET.Element(f"{{{gexf_ns}}}attributes", {"class": "edge", "mode": "static"})
+            graph_el.insert(0, edge_attrs_el)
+
+        edge_attr_id_by_title = {}
+        max_attr_id = -1
+        for a_el in root.findall(".//g:attributes/g:attribute", ns):
+            aid_str = a_el.attrib.get("id", "")
+            if aid_str.isdigit():
+                max_attr_id = max(max_attr_id, int(aid_str))
+        if edge_attrs_el is not None:
+            for a_el in edge_attrs_el.findall("g:attribute", ns):
+                edge_attr_id_by_title[a_el.attrib["title"]] = a_el.attrib["id"]
+
+        def infer_gexf_type(val):
+            if isinstance(val, bool):
+                return "boolean"
+            if isinstance(val, int):
+                return "long"
+            if isinstance(val, float):
+                return "double"
+            return "string"
+
+        edges_el = graph_el.find("g:edges", ns) if graph_el is not None else None
+        if graph_el is not None:
+            if edges_el is not None:
+                edges_el.clear()
+            else:
+                edges_el = ET.SubElement(graph_el, f"{{{gexf_ns}}}edges")
+
+            for idx_e, (u, v, d) in enumerate(full_graph.edges(data=True)):
+                eid_val = str(d.get("id", idx_e))
+                w_val = float(d.get("weight", 1.0) or 0.0)
+                e_el = ET.SubElement(
+                    edges_el,
+                    f"{{{gexf_ns}}}edge",
+                    {
+                        "id": eid_val,
+                        "source": str(u),
+                        "target": str(v),
+                        "weight": f"{w_val:.6f}".rstrip("0").rstrip(".") if w_val != int(w_val) else f"{w_val:.1f}",
+                    },
+                )
+                attvalues_el = None
+                for k, val in d.items():
+                    if k in ("id", "weight") or val is None:
+                        continue
+                    if k not in edge_attr_id_by_title and edge_attrs_el is not None:
+                        max_attr_id += 1
+                        new_aid = str(max_attr_id)
+                        ET.SubElement(
+                            edge_attrs_el,
+                            f"{{{gexf_ns}}}attribute",
+                            {"id": new_aid, "title": str(k), "type": infer_gexf_type(val)},
+                        )
+                        edge_attr_id_by_title[k] = new_aid
+                    aid = edge_attr_id_by_title.get(k)
+                    if aid is None:
+                        continue
+                    val_str = ("true" if val else "false") if isinstance(val, bool) else str(val)
+                    if attvalues_el is None:
+                        attvalues_el = ET.SubElement(e_el, f"{{{gexf_ns}}}attvalues")
+                    ET.SubElement(attvalues_el, f"{{{gexf_ns}}}attvalue", {"for": aid, "value": val_str})
+
+        out_buf = io.BytesIO()
+        ET.ElementTree(root).write(out_buf, encoding="utf-8", xml_declaration=True)
+        return out_buf.getvalue().decode("utf-8")
 
     def insert_feature(self, cur_pg_id, new_feature):
         #emit_extra=False
@@ -4779,6 +5844,7 @@ def main():
     parser.add_argument('--order_contigs', choices=["none","area","tfs"], help='produce output that orders contigs for rectilinear layout', required=False, default="none")
     parser.add_argument('--contig_output', help='output file that orders contigs for rectilinear layout', required=False, default=None)
     parser.add_argument('--layout', help='run gephi layout code for gexf', required=False, default=False, action='store_true')
+    parser.add_argument('--layout_mode', choices=['decoupled', 'classic'], default='classic', required=False, help="Layout spring mode when --layout is active: 'classic' (default) lays out the raw coupled graph; 'decoupled' decouples cross-replicon bridges and long-range jump chords during Yifan Hu Multilevel + Procrustes alignment.")
     parser.add_argument("--output", type=str, help="the path and base name give to the output files. if not given goes to stdout", required=False, default=sys.stdout)
     parser.add_argument("--rfgraph", type=str, help="create rf-graph gexf file at the following location", required=False, default=None)
     parser.add_argument("--diversity", type=str, help="calculate diversity quotient according to given taxa level", required=False, default="genus", choices=["genus","species"])
@@ -4895,7 +5961,7 @@ def main():
         "inverted_blocks": inversions_count,                                     # 1 block = 1 event
         "assembly_breaks": assembly_repeat_breaks_count + scaffolds_count,       # Shattered repeat nodes + Scaffold bridges
         "fragmented_cnv": len(fragmented_cnv_clusters),                          # Shattered / fragmented localized repeat clusters
-        "parameters": {"k": pargs.ksize, "min": pargs.min},
+        "parameters": {"k": pargs.ksize, "min": pargs.min, "layout_mode": pargs.layout_mode},
         "block_manifest": list(block_ids),
         "contig_map": contig_map,
         "synteny_tree": gmaker.compute_synteny_tree()
@@ -4912,10 +5978,23 @@ def main():
     gmaker.serialize_graph_for_gexf(graph_to_write)
     
     if pargs.layout:
-        gexf_capture = io.BytesIO() 
-        nx.readwrite.write_gexf(graph_to_write, gexf_capture) 
-        # Decode the bytes into a string
-        raw_gexf_str = gexf_capture.getvalue().decode('utf-8')
+        full_gexf_capture = io.BytesIO()
+        nx.readwrite.write_gexf(graph_to_write, full_gexf_capture)
+        full_raw_gexf_str = full_gexf_capture.getvalue().decode('utf-8')
+
+        use_decoupled_layout = (getattr(pargs, "layout_mode", "classic") == "decoupled")
+        layout_graph = graph_to_write
+        if use_decoupled_layout:
+            layout_graph, n_cross_dec, n_chord_dec, n_virt_splices = gmaker.build_decoupled_layout_graph(graph_to_write)
+            logging.warning(
+                f"Layout Spring Decoupling: Withheld {n_cross_dec} cross-block edges and "
+                f"{n_chord_dec} long-range short-circuit chords (+{n_virt_splices} virtual backbone continuity splices)."
+            )
+            layout_capture = io.BytesIO()
+            nx.readwrite.write_gexf(layout_graph, layout_capture)
+            raw_gexf_str = layout_capture.getvalue().decode('utf-8')
+        else:
+            raw_gexf_str = full_raw_gexf_str
     
         # 1. Check if the user provided it via an environment variable (Great for HPC / module systems)
         layout_jar = os.environ.get('PANACONDA_LAYOUT_JAR')
@@ -4933,8 +6012,8 @@ def main():
         if not os.path.exists(layout_jar):
             logging.error(f"Layout failed: Cannot find gexf_layout.jar at {layout_jar}.")
             logging.error("Please set the PANACONDA_LAYOUT_JAR environment variable to the correct path.")
-            # Gracefully save the un-laid-out graph instead of crashing
-            raw_gexf_output = raw_gexf_str 
+            # Gracefully save the un-laid-out FULL graph instead of crashing
+            raw_gexf_output = full_raw_gexf_str
         else:
             logging.warning(f"Using layout jar at: {layout_jar}")
             layout_cmd = ["java", "-jar", layout_jar]
@@ -4951,9 +6030,13 @@ def main():
                 
             if p.returncode != 0:
                 logging.error(f"Layout algorithm failed with return code {p.returncode}")
-                # Optional: Fallback to the un-laid-out graph if Java completely crashed
+                # Fallback to the un-laid-out FULL graph if Java completely crashed
                 if not raw_gexf_output:
-                    raw_gexf_output = raw_gexf_str
+                    raw_gexf_output = full_raw_gexf_str
+                elif use_decoupled_layout:
+                    raw_gexf_output = gmaker.reconcile_decoupled_layout_gexf(graph_to_write, layout_graph, raw_gexf_output)
+            elif use_decoupled_layout and raw_gexf_output:
+                raw_gexf_output = gmaker.reconcile_decoupled_layout_gexf(graph_to_write, layout_graph, raw_gexf_output)
                 
     else:
         # If not using layout, intercept NetworkX bytes buffer to ensure clean JSON
