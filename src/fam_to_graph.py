@@ -27,6 +27,7 @@ import urllib
 import urllib.parse
 import xml.etree.ElementTree as ET
 import collections
+import concurrent.futures
 
 embed_info = False
 
@@ -4680,7 +4681,8 @@ class GraphMaker():
                 backbone_adj[rec["u"]].add(rec["v"])
                 backbone_adj[rec["v"]].add(rec["u"])
 
-        # 3. Populate layout_g with gentle backbone vs. bubble weight contrast for ForceAtlas2 stages
+        # 3. Populate layout_g keeping backbone edge weights in native (0, 1.0] scale so YifanHu / ForceAtlas2
+        #    do not over-compress large replicons, while gently softening bubble/short-circuit branch tension
         for rec in edge_records:
             if rec["idx"] in removed_indices:
                 continue
@@ -4690,46 +4692,207 @@ class GraphMaker():
                 str(ed.get("is_superbubble", "")).lower() == "true"
                 or str(ed.get("alternative_path", "")).lower() == "true"
             )
-            ed["weight"] = (1.0 + 3.0 * (w * w)) if (not is_bubble and not rec["is_sc"]) else max(0.15, 0.5 * w)
+            ed["weight"] = max(0.05, min(1.0, w)) if (not is_bubble and not rec["is_sc"]) else max(0.05, min(1.0, 0.45 * w))
             layout_g.add_edge(rec["u"], rec["v"], **ed)
 
         for u_s, v_s in virtual_splices:
             if not layout_g.has_edge(u_s, v_s):
-                layout_g.add_edge(u_s, v_s, weight=4.0)
+                layout_g.add_edge(u_s, v_s, weight=1.0)
 
         return layout_g, num_cross_removed, num_chords_removed, len(virtual_splices)
 
-    def reconcile_decoupled_layout_gexf(self, full_graph, layout_graph, laid_out_gexf_str):
+    def run_decoupled_component_layouts(self, full_graph, layout_graph, full_raw_gexf_str, layout_cmd):
         """
-        Transfers Yifan Hu Multilevel + ForceAtlas2 coordinates from `laid_out_gexf_str` onto
-        the complete intact `full_graph`:
+        Runs Gephi layout (`gexf_layout.jar`) independently on each decoupled major replicon component
+        (in parallel) and in a single separate batch for small unplaced Fragment components.
+        Each major replicon receives unhindered multilevel coarsening, 100% of its own Barnes-Hut quadtree
+        resolution, and centered ForceAtlas2 gravity; median edge lengths are then normalized across batches
+        before Procrustes orientation and silhouette contour packing.
+        """
+        undir_layout = layout_graph.to_undirected() if layout_graph.is_directed() else layout_graph
+        all_comps = sorted(
+            [list(c) for c in nx.connected_components(undir_layout) if len(c) > 0],
+            key=lambda c: (-len(c), min(str(x) for x in c)),
+        )
+        total_nodes = sum(len(c) for c in all_comps)
+        if total_nodes == 0:
+            return full_raw_gexf_str
+
+        major_thresh = max(35, int(0.03 * total_nodes)) if (total_nodes >= 30 and len(all_comps) >= 2) else 0
+        if major_thresh > 0:
+            major_comps = [c for c in all_comps if len(c) >= major_thresh]
+            if not major_comps:
+                major_comps = [all_comps[0]]
+        else:
+            major_comps = [ [n for c in all_comps for n in c] ]
+
+        major_node_sets = [set(c) for c in major_comps]
+        major_union = set().union(*major_node_sets) if major_node_sets else set()
+
+        frag_comps = []
+        singleton_nodes = []
+        if major_thresh > 0:
+            for c in all_comps:
+                if c[0] in major_union:
+                    continue
+                if len(c) == 1:
+                    singleton_nodes.append(c[0])
+                else:
+                    frag_comps.append(c)
+
+        batches = []
+        for idx_m, m_comp in enumerate(major_comps):
+            batches.append((f"replicon_{idx_m + 1}", set(m_comp), [m_comp]))
+        if frag_comps:
+            frag_union = set().union(*(set(fc) for fc in frag_comps))
+            batches.append(("fragments", frag_union, frag_comps))
+
+        def build_minimal_subgexf(node_subset):
+            sub_g = nx.DiGraph() if layout_graph.is_directed() else nx.Graph()
+            for n in node_subset:
+                sub_g.add_node(str(n))
+            for u, v, d in layout_graph.edges(data=True):
+                if u in node_subset and v in node_subset:
+                    w_val = float(d.get("weight", 1.0) or 0.05)
+                    sub_g.add_edge(str(u), str(v), weight=max(0.05, w_val))
+            buf = io.BytesIO()
+            nx.readwrite.write_gexf(sub_g, buf)
+            return buf.getvalue().decode("utf-8")
+
+        def run_single_batch(batch_tuple):
+            b_name, b_nodes, b_comp_list = batch_tuple
+            sub_xml = build_minimal_subgexf(b_nodes)
+            p = Popen(layout_cmd, stdout=PIPE, stdin=PIPE, stderr=PIPE, text=True)
+            out_xml, err_txt = p.communicate(input=sub_xml)
+            return b_name, b_nodes, b_comp_list, p.returncode, out_xml, err_txt
+
+        logging.warning(
+            f"Per-Component Decoupled Layout: Running {len(batches)} independent Gephi layout batch(es) "
+            f"({len(major_comps)} major replicon(s)"
+            + (f" + 1 fragment batch of {len(frag_comps)} subgraphs" if frag_comps else "")
+            + f", {len(singleton_nodes)} singleton(s))."
+        )
+
+        max_workers = min(3, max(1, len(batches)))
+        if max_workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                results = list(pool.map(run_single_batch, batches))
+        else:
+            results = [run_single_batch(b) for b in batches]
+
+        combined_pos = {}
+        combined_viz = {}
+        batch_records = []
+
+        for b_name, b_nodes, b_comp_list, rc, out_xml, err_txt in results:
+            if err_txt and err_txt.strip():
+                logging.info(f"--- Layout STDERR [{b_name}] ---\n{err_txt.strip()}\n-------------------------------")
+            if rc != 0 or not out_xml:
+                logging.error(f"Layout batch [{b_name}] failed (rc={rc}); falling back to un-laid-out full graph.")
+                return None
+
+            b_root = ET.fromstring(out_xml)
+            m_ns = re.match(r"^\{([^}]+)\}", b_root.tag)
+            b_gns = m_ns.group(1) if m_ns else "http://www.gexf.net/1.2draft"
+            b_vns = "http://www.gexf.net/1.2draft/viz"
+            b_ns_map = {"g": b_gns, "viz": b_vns}
+
+            b_pos = {}
+            for n_el in b_root.findall(".//g:node", b_ns_map):
+                nid = str(n_el.attrib["id"])
+                pos_el = n_el.find("viz:position", b_ns_map)
+                if pos_el is not None:
+                    b_pos[nid] = [
+                        float(pos_el.attrib.get("x", "0.0")),
+                        float(pos_el.attrib.get("y", "0.0")),
+                        float(pos_el.attrib.get("z", "0.0")),
+                    ]
+                sz_el = n_el.find("viz:size", b_ns_map)
+                col_el = n_el.find("viz:color", b_ns_map)
+                sz_val = sz_el.attrib.get("value", "10.0") if sz_el is not None else "10.0"
+                if col_el is not None:
+                    rgb_val = (col_el.attrib.get("r", "153"), col_el.attrib.get("g", "153"), col_el.attrib.get("b", "153"))
+                else:
+                    rgb_val = ("153", "153", "153")
+                combined_viz[nid] = (sz_val, rgb_val)
+
+            elens = []
+            for u, v in layout_graph.edges():
+                if u in b_nodes and v in b_nodes:
+                    su, sv = str(u), str(v)
+                    if su in b_pos and sv in b_pos:
+                        d_len = math.hypot(b_pos[su][0] - b_pos[sv][0], b_pos[su][1] - b_pos[sv][1])
+                        if d_len > 1e-4:
+                            elens.append(d_len)
+            elens.sort()
+            med_elen = elens[len(elens) // 2] if elens else None
+            batch_records.append((b_name, b_comp_list, b_pos, med_elen))
+
+        # Normalize edge-length scale across batches so node-to-node density matches the primary replicon
+        ref_elen = batch_records[0][3] if batch_records else None
+        for idx_b, (b_name, b_comp_list, b_pos, med_elen) in enumerate(batch_records):
+            scale = 1.0
+            if idx_b > 0 and ref_elen and ref_elen > 1e-3 and med_elen and med_elen > 1e-3:
+                scale = max(0.25, min(4.0, ref_elen / med_elen))
+            if abs(scale - 1.0) > 1e-3:
+                for sub_c in b_comp_list:
+                    c_strs = [str(n) for n in sub_c if str(n) in b_pos]
+                    if not c_strs:
+                        continue
+                    cx = sum(b_pos[s][0] for s in c_strs) / len(c_strs)
+                    cy = sum(b_pos[s][1] for s in c_strs) / len(c_strs)
+                    for s in c_strs:
+                        b_pos[s][0] = cx + (b_pos[s][0] - cx) * scale
+                        b_pos[s][1] = cy + (b_pos[s][1] - cy) * scale
+            combined_pos.update(b_pos)
+
+        for sn in singleton_nodes:
+            sid = str(sn)
+            combined_pos[sid] = [0.0, 0.0, 0.0]
+            combined_viz.setdefault(sid, ("10.0", ("153", "153", "153")))
+
+        return self.reconcile_decoupled_layout_gexf(
+            full_graph,
+            layout_graph,
+            full_raw_gexf_str,
+            precomputed_raw_pos=combined_pos,
+            precomputed_viz=combined_viz,
+        )
+
+    def reconcile_decoupled_layout_gexf(self, full_graph, layout_graph, laid_out_gexf_str, precomputed_raw_pos=None, precomputed_viz=None):
+        """
+        Transfers Yifan Hu Multilevel + ForceAtlas2 coordinates from `laid_out_gexf_str` (or
+        `precomputed_raw_pos` from per-component decoupled layouts) onto the complete intact `full_graph`:
           1. Separates decoupled major replicon components into a clean non-overlapping layout.
           2. Applies closed-form 2D Orthogonal Procrustes (rigid rotation + reflection) per
              major replicon component around its centroid so cross-replicon attachment points
-             face each other directly across the inter-replicon channel.
+             face each other directly across the inter-replicon channel, followed by scanline contour nesting.
           3. Docks small unplaced Fragment components neatly below the major replicons.
           4. Restores 100% of `full_graph`'s original edges, weights, and attributes while
              removing any temporary virtual continuity splice edges.
         """
-        gexf_ns = "http://www.gexf.net/1.2draft"
+        root = ET.fromstring(laid_out_gexf_str)
+        m_root_ns = re.match(r"^\{([^}]+)\}", root.tag)
+        gexf_ns = m_root_ns.group(1) if m_root_ns else "http://www.gexf.net/1.2draft"
         viz_ns = "http://www.gexf.net/1.2draft/viz"
         ET.register_namespace("", gexf_ns)
         ET.register_namespace("viz", viz_ns)
         ET.register_namespace("xsi", "http://www.w3.org/2001/XMLSchema-instance")
         ns = {"g": gexf_ns, "viz": viz_ns}
 
-        root = ET.fromstring(laid_out_gexf_str)
-
-        raw_pos = {}
-        for n_el in root.findall(".//g:node", ns):
-            nid = str(n_el.attrib["id"])
-            pos_el = n_el.find("viz:position", ns)
-            if pos_el is not None:
-                raw_pos[nid] = [
-                    float(pos_el.attrib.get("x", "0.0")),
-                    float(pos_el.attrib.get("y", "0.0")),
-                    float(pos_el.attrib.get("z", "0.0")),
-                ]
+        if precomputed_raw_pos is not None:
+            raw_pos = {str(k): list(v) for k, v in precomputed_raw_pos.items()}
+        else:
+            raw_pos = {}
+            for n_el in root.findall(".//g:node", ns):
+                nid = str(n_el.attrib["id"])
+                pos_el = n_el.find("viz:position", ns)
+                if pos_el is not None:
+                    raw_pos[nid] = [
+                        float(pos_el.attrib.get("x", "0.0")),
+                        float(pos_el.attrib.get("y", "0.0")),
+                        float(pos_el.attrib.get("z", "0.0")),
+                    ]
 
         if not raw_pos:
             return laid_out_gexf_str
@@ -5040,11 +5203,16 @@ class GraphMaker():
                     cur_x += fw + pad_x
                     shelf_h = max(shelf_h, fh)
 
-        # 4. Write aligned positions onto XML nodes
+        # 4. Write aligned positions (and viz size/color metadata if missing) onto XML nodes
         for n_el in root.findall(".//g:node", ns):
             nid = str(n_el.attrib["id"])
             if nid not in aligned_pos:
                 continue
+            sz_meta, rgb_meta = (precomputed_viz.get(nid) if precomputed_viz else None) or ("10.0", ("153", "153", "153"))
+            sz_el = n_el.find("viz:size", ns)
+            if sz_el is None:
+                sz_el = ET.SubElement(n_el, f"{{{viz_ns}}}size")
+                sz_el.attrib["value"] = str(sz_meta)
             pos_el = n_el.find("viz:position", ns)
             if pos_el is None:
                 pos_el = ET.SubElement(n_el, f"{{{viz_ns}}}position")
@@ -5052,6 +5220,12 @@ class GraphMaker():
             pos_el.attrib["x"] = f"{x_val:.4f}"
             pos_el.attrib["y"] = f"{y_val:.4f}"
             pos_el.attrib["z"] = f"{z_val:.4f}"
+            col_el = n_el.find("viz:color", ns)
+            if col_el is None:
+                col_el = ET.SubElement(n_el, f"{{{viz_ns}}}color")
+                col_el.attrib["r"] = str(rgb_meta[0])
+                col_el.attrib["g"] = str(rgb_meta[1])
+                col_el.attrib["b"] = str(rgb_meta[2])
 
         # 5. Restore complete original edge set, weights, and attributes from full_graph
         graph_el = root.find("g:graph", ns)
@@ -5990,11 +6164,6 @@ def main():
                 f"Layout Spring Decoupling: Withheld {n_cross_dec} cross-block edges and "
                 f"{n_chord_dec} long-range short-circuit chords (+{n_virt_splices} virtual backbone continuity splices)."
             )
-            layout_capture = io.BytesIO()
-            nx.readwrite.write_gexf(layout_graph, layout_capture)
-            raw_gexf_str = layout_capture.getvalue().decode('utf-8')
-        else:
-            raw_gexf_str = full_raw_gexf_str
     
         # 1. Check if the user provided it via an environment variable (Great for HPC / module systems)
         layout_jar = os.environ.get('PANACONDA_LAYOUT_JAR')
@@ -6019,24 +6188,30 @@ def main():
             layout_cmd = ["java", "-jar", layout_jar]
             logging.warning("laying out graph")
             logging.warning(" ".join(layout_cmd))
-            
-            # In Python 3, Popen with string input requires text=True
-            p = Popen(layout_cmd, stdout=PIPE, stdin=PIPE, stderr=PIPE, text=True)
-            raw_gexf_output, err = p.communicate(input=raw_gexf_str)
-            if err and err.strip():
-                logging.warning("--- Layout Algorithm STDERR ---")
-                logging.warning(err.strip())
-                logging.warning("-------------------------------")
-                
-            if p.returncode != 0:
-                logging.error(f"Layout algorithm failed with return code {p.returncode}")
-                # Fallback to the un-laid-out FULL graph if Java completely crashed
-                if not raw_gexf_output:
+
+            if use_decoupled_layout:
+                per_comp_out = gmaker.run_decoupled_component_layouts(
+                    graph_to_write,
+                    layout_graph,
+                    full_raw_gexf_str,
+                    layout_cmd,
+                )
+                if per_comp_out:
+                    raw_gexf_output = per_comp_out
+                else:
                     raw_gexf_output = full_raw_gexf_str
-                elif use_decoupled_layout:
-                    raw_gexf_output = gmaker.reconcile_decoupled_layout_gexf(graph_to_write, layout_graph, raw_gexf_output)
-            elif use_decoupled_layout and raw_gexf_output:
-                raw_gexf_output = gmaker.reconcile_decoupled_layout_gexf(graph_to_write, layout_graph, raw_gexf_output)
+            else:
+                # Classic coupled layout: single pass over the complete graph
+                p = Popen(layout_cmd, stdout=PIPE, stdin=PIPE, stderr=PIPE, text=True)
+                raw_gexf_output, err = p.communicate(input=full_raw_gexf_str)
+                if err and err.strip():
+                    logging.warning("--- Layout Algorithm STDERR ---")
+                    logging.warning(err.strip())
+                    logging.warning("-------------------------------")
+                if p.returncode != 0:
+                    logging.error(f"Layout algorithm failed with return code {p.returncode}")
+                    if not raw_gexf_output:
+                        raw_gexf_output = full_raw_gexf_str
                 
     else:
         # If not using layout, intercept NetworkX bytes buffer to ensure clean JSON
