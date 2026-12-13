@@ -3415,14 +3415,18 @@ class GraphMaker():
             major_only = {b for b in ublocks if b.startswith("Block_")}
             nb_major = non_bridging_major_blocks(useqs)
             eff_major = major_only | nb_major
-            both_endpoints_cassette = (
-                self.pg_graph.nodes[u].get('block') == "Mobile Cassette"
-                and self.pg_graph.nodes[v].get('block') == "Mobile Cassette"
+            touches_replicon_bridge = (
+                self.pg_graph.nodes[u].get('block') == "Replicon Bridge"
+                or self.pg_graph.nodes[v].get('block') == "Replicon Bridge"
             )
-            if "Replicon Bridge" in ublocks or (len(eff_major) > 1 and (useqs & bridging_sequences)):
+            touches_mobile_cassette = (
+                self.pg_graph.nodes[u].get('block') == "Mobile Cassette"
+                or self.pg_graph.nodes[v].get('block') == "Mobile Cassette"
+            )
+            if "Replicon Bridge" in ublocks or touches_replicon_bridge or (len(eff_major) > 1 and (useqs & bridging_sequences)):
                 d['block'] = "Replicon Bridge"
                 has_replicon_bridge = True
-            elif "Mobile Cassette" in ublocks or len(nb_major) >= 2 or len(major_only) > 1 or both_endpoints_cassette:
+            elif "Mobile Cassette" in ublocks or touches_mobile_cassette or len(nb_major) >= 2 or len(major_only) > 1:
                 d['block'] = "Mobile Cassette"
                 has_mobile_cassette = True
             elif len(eff_major) >= 1:
@@ -5202,6 +5206,16 @@ class GraphMaker():
                         aligned_pos[nid][1] = raw_pos[nid][1] + dy
                     cur_x += fw + pad_x
                     shelf_h = max(shelf_h, fh)
+
+            # Re-center overall layout bounding box around (0, 0)
+            all_xs = [pt[0] for pt in aligned_pos.values()]
+            all_ys = [pt[1] for pt in aligned_pos.values()]
+            if all_xs and all_ys:
+                mid_x = 0.5 * (min(all_xs) + max(all_xs))
+                mid_y = 0.5 * (min(all_ys) + max(all_ys))
+                for pt in aligned_pos.values():
+                    pt[0] -= mid_x
+                    pt[1] -= mid_y
 
         # 4. Write aligned positions (and viz size/color metadata if missing) onto XML nodes
         for n_el in root.findall(".//g:node", ns):
