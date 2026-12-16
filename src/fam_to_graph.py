@@ -3044,16 +3044,37 @@ class GraphMaker():
         momentum_key = 'genomes' if self.context == 'feature' else 'sequences'
 
         # 0. Pre-compute Contig/Genome TF-IDF Weights (Completeness x Structural Fidelity)
+        #    and Contig Terminal Windows (to distinguish sequential draft-contig tiling from parallel replicons)
         seq_to_genome = {}
         tf_weight = {}
+        seq_terminal_nodes = {}
+        term_win = max(1, self.ksize)
         for g_id, contigs in self.replicon_map.items():
             g_total = max(1, sum(len(f_arr) for f_arr in contigs.values()))
             for c_id, f_arr in contigs.items():
                 seq_to_genome[c_id] = g_id
                 tf_weight[c_id] = float(len(f_arr)) / float(g_total)
+                assigned_pgs = [
+                    self.feature_index[f].pg_assignment
+                    for f in f_arr
+                    if self.feature_index[f].pg_assignment is not None
+                ]
+                term_set = seq_terminal_nodes.setdefault(c_id, set())
+                if assigned_pgs:
+                    term_set.update(assigned_pgs[:term_win])
+                    term_set.update(assigned_pgs[-term_win:])
             if momentum_key == 'genomes':
                 max_c = max((len(f_arr) for f_arr in contigs.values()), default=0)
                 tf_weight[g_id] = float(max_c) / float(g_total)
+
+        def is_terminal_tile(seq_id, u_node, v_node, active_genomes_on_edge):
+            g_id = seq_to_genome.get(seq_id)
+            if g_id and g_id in active_genomes_on_edge:
+                return False
+            term_nodes = seq_terminal_nodes.get(seq_id)
+            if not term_nodes:
+                return False
+            return (u_node in term_nodes) or (v_node in term_nodes)
 
         promiscuity_flags = {'inter_contig_rearrangement', 'breakpoint_junction', 'repeat_fragmentation_junction', 'alt_path_junction', 'bridge_junction'}
         promiscuity_hits = collections.defaultdict(int)
@@ -3088,6 +3109,7 @@ class GraphMaker():
         block_id = 1
         block_manifest = []
         block_threads = {}
+        claimed_major_nodes = set()
         small_walks = []
         
         # Initialize default edge and node blocks on the Directed Graph
@@ -3143,53 +3165,70 @@ class GraphMaker():
                     if any(nxt_data.get(flag) for flag in junction_flags):
                         continue
                         
-                    original_edge_threads = set(info['threads'])
-                    overlap = momentum.intersection(original_edge_threads)
+                    remaining_edge_threads = set(info['threads'])
+                    overlap = momentum.intersection(remaining_edge_threads)
                     if not overlap:
                         continue
                         
+                    all_edge_threads = set(nxt_data.get(momentum_key, remaining_edge_threads))
+                    active_edge_genomes = (
+                        {seq_to_genome[s] for s in (momentum & all_edge_threads) if s in seq_to_genome}
+                        if momentum_key == 'sequences'
+                        else set()
+                    )
                     continuing_w = sum(get_t_weight(s) for s in overlap)
                     competing_w = 0.0
                     if momentum_key == 'sequences' and mom_genomes:
                         competing_w = sum(
-                            get_t_weight(s) for s in (original_edge_threads - momentum)
+                            get_t_weight(s) for s in (all_edge_threads - momentum)
                             if seq_to_genome.get(s) in mom_genomes
+                            and not is_terminal_tile(s, curr_node, nxt, active_edge_genomes)
                         )
                         # TF-IDF Replicon Exclusivity Guard: Do not bleed into a second replicon via a minority thread
                         if not nxt_data.get('is_scaffold_path') and competing_w > continuing_w:
                             continue
                             
-                    candidates.append((continuing_w, edge_tuple, nxt, info, nxt_data, original_edge_threads, overlap, competing_w))
+                    candidates.append((continuing_w, edge_tuple, nxt, info, nxt_data, remaining_edge_threads, active_edge_genomes))
                 
                 # Sort ascending so the highest TF-IDF weighted continuation is pushed last and popped first (classic TFS)
                 candidates.sort(key=lambda x: x[0])
                 
-                for continuing_w, edge_tuple, nxt, info, nxt_data, original_edge_threads, overlap, competing_w in candidates:
+                for continuing_w, edge_tuple, nxt, info, nxt_data, remaining_edge_threads, active_edge_genomes in candidates:
                     # Re-verify overlap in case threads were updated
                     actual_overlap = momentum.intersection(info['threads'])
                     if not actual_overlap:
                         continue
-                    info['threads'] -= actual_overlap
                     current_edges.append(edge_tuple)
                     current_nodes.add(nxt)
                     
-                    # RULE 1: MOMENTUM LOCK at Conflict Nodes
-                    if any(curr_node_flags.get(flag) for flag in ["synteny_breakpoint", "repeat_ambiguity_fragmentation", "alternative_path", "translocation_bridge"]):
+                    # RULE 1: MOMENTUM LOCK at Conflict Nodes (unless explicitly traversing an in-line scaffold join)
+                    if not nxt_data.get('is_scaffold_path') and any(
+                        curr_node_flags.get(flag)
+                        for flag in ["synteny_breakpoint", "repeat_ambiguity_fragmentation", "alternative_path", "translocation_bridge"]
+                    ):
                         new_momentum = momentum
-                    elif momentum_key == 'sequences' and competing_w > 0.0 and not nxt_data.get('is_scaffold_path'):
-                        safe_recruit = {s for s in original_edge_threads if s in momentum or seq_to_genome.get(s) not in mom_genomes}
+                    elif momentum_key == 'sequences' and not nxt_data.get('is_scaffold_path'):
+                        safe_recruit = {
+                            s for s in info['threads']
+                            if s in momentum
+                            or seq_to_genome.get(s) not in mom_genomes
+                            or is_terminal_tile(s, curr_node, nxt, active_edge_genomes)
+                        }
                         new_momentum = momentum.union(safe_recruit)
                     else:
-                        new_momentum = momentum.union(original_edge_threads)
+                        new_momentum = momentum.union(info['threads'])
                         
+                    info['threads'] -= (new_momentum & info['threads'])
                     walk_all_threads.update(new_momentum)
                     stack.append((nxt, new_momentum))
             
-            # 3. Evaluate Block Size
-            if len(current_nodes) >= min_nodes_req:
+            # 3. Evaluate Marginal (Uncovered) Block Support
+            novel_nodes = current_nodes - claimed_major_nodes
+            if len(novel_nodes) >= min_nodes_req:
                 final_block_label = current_block
                 block_manifest.append(current_block)
                 block_threads[final_block_label] = walk_all_threads
+                claimed_major_nodes.update(current_nodes)
                 block_id += 1
                 
                 # 4. Apply Major Block Labels to the DIRECTED graph
