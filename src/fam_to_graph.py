@@ -4744,6 +4744,38 @@ class GraphMaker():
 
         return layout_g, num_cross_removed, num_chords_removed, len(virtual_splices)
 
+    def detect_effective_cpus(self):
+        candidates = []
+        for env_key in ("P3_ALLOCATED_CPU", "SLURM_CPUS_PER_TASK", "OMP_NUM_THREADS"):
+            val = os.environ.get(env_key, "").strip()
+            if val.isdigit() and int(val) >= 1:
+                candidates.append(int(val))
+        if hasattr(os, "sched_getaffinity"):
+            try:
+                aff = len(os.sched_getaffinity(0))
+                if aff >= 1:
+                    candidates.append(aff)
+            except OSError:
+                pass
+        try:
+            if os.path.exists("/sys/fs/cgroup/cpu.max"):
+                with open("/sys/fs/cgroup/cpu.max") as cf:
+                    parts = cf.read().strip().split()
+                    if len(parts) >= 2 and parts[0] != "max":
+                        quota, period = int(parts[0]), int(parts[1])
+                        if quota > 0 and period > 0:
+                            candidates.append(max(1, quota // period))
+            elif os.path.exists("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") and os.path.exists("/sys/fs/cgroup/cpu/cpu.cfs_period_us"):
+                with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") as qf, open("/sys/fs/cgroup/cpu/cpu.cfs_period_us") as pf:
+                    quota, period = int(qf.read().strip()), int(pf.read().strip())
+                    if quota > 0 and period > 0:
+                        candidates.append(max(1, quota // period))
+        except (OSError, ValueError):
+            pass
+        sys_cpus = os.cpu_count() or 2
+        candidates.append(sys_cpus)
+        return max(1, min(candidates))
+
     def run_decoupled_component_layouts(self, full_graph, layout_graph, full_raw_gexf_str, layout_cmd):
         """
         Runs Gephi layout (`gexf_layout.jar`) independently on each decoupled major replicon component
@@ -4802,10 +4834,17 @@ class GraphMaker():
             nx.readwrite.write_gexf(sub_g, buf)
             return buf.getvalue().decode("utf-8")
 
+        eff_cpus = self.detect_effective_cpus()
+        max_workers = min(3, max(1, len(batches)), max(1, eff_cpus // 3))
+        jvm_threads = max(1, min(4, eff_cpus // max_workers))
+        batch_layout_cmd = list(layout_cmd)
+        if batch_layout_cmd and os.path.basename(batch_layout_cmd[0]).startswith("java"):
+            batch_layout_cmd = [batch_layout_cmd[0], f"-Dpanaconda.threads={jvm_threads}"] + batch_layout_cmd[1:]
+
         def run_single_batch(batch_tuple):
             b_name, b_nodes, b_comp_list = batch_tuple
             sub_xml = build_minimal_subgexf(b_nodes)
-            p = Popen(layout_cmd, stdout=PIPE, stdin=PIPE, stderr=PIPE, text=True)
+            p = Popen(batch_layout_cmd, stdout=PIPE, stdin=PIPE, stderr=PIPE, text=True)
             out_xml, err_txt = p.communicate(input=sub_xml)
             return b_name, b_nodes, b_comp_list, p.returncode, out_xml, err_txt
 
@@ -4813,10 +4852,9 @@ class GraphMaker():
             f"Per-Component Decoupled Layout: Running {len(batches)} independent Gephi layout batch(es) "
             f"({len(major_comps)} major replicon(s)"
             + (f" + 1 fragment batch of {len(frag_comps)} subgraphs" if frag_comps else "")
-            + f", {len(singleton_nodes)} singleton(s))."
+            + f", {len(singleton_nodes)} singleton(s); workers={max_workers}, threads/jvm={jvm_threads}, cpus={eff_cpus})."
         )
 
-        max_workers = min(3, max(1, len(batches)))
         if max_workers > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 results = list(pool.map(run_single_batch, batches))
@@ -4871,22 +4909,52 @@ class GraphMaker():
             med_elen = elens[len(elens) // 2] if elens else None
             batch_records.append((b_name, b_comp_list, b_pos, med_elen))
 
-        # Normalize edge-length scale across batches so node-to-node density matches the primary replicon
+        # Normalize edge-length scale across batches so node-to-node density matches the primary replicon,
+        # while clamping shrink factors so post-scaling never re-introduces node disc occlusion (< 21.5).
+        def subcomp_min_pair_dist(c_ids, pos_map):
+            if len(c_ids) <= 1:
+                return None
+            cell = 45.0
+            grid = {}
+            for idx_pt, sid in enumerate(c_ids):
+                x, y = pos_map[sid][0], pos_map[sid][1]
+                gx, gy = int(math.floor(x / cell)), int(math.floor(y / cell))
+                grid.setdefault((gx, gy), []).append((idx_pt, x, y))
+            min_d = None
+            for (gx, gy), bucket in grid.items():
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        other = grid.get((gx + dx, gy + dy), ())
+                        for i1, x1, y1 in bucket:
+                            for i2, x2, y2 in other:
+                                if i2 <= i1:
+                                    continue
+                                d = math.hypot(x1 - x2, y1 - y2)
+                                if d > 1e-6 and (min_d is None or d < min_d):
+                                    min_d = d
+            return min_d
+
         ref_elen = batch_records[0][3] if batch_records else None
         for idx_b, (b_name, b_comp_list, b_pos, med_elen) in enumerate(batch_records):
-            scale = 1.0
+            base_scale = 1.0
             if idx_b > 0 and ref_elen and ref_elen > 1e-3 and med_elen and med_elen > 1e-3:
-                scale = max(0.25, min(4.0, ref_elen / med_elen))
-            if abs(scale - 1.0) > 1e-3:
+                base_scale = max(0.25, min(4.0, ref_elen / med_elen))
+            if abs(base_scale - 1.0) > 1e-3:
                 for sub_c in b_comp_list:
                     c_strs = [str(n) for n in sub_c if str(n) in b_pos]
                     if not c_strs:
                         continue
-                    cx = sum(b_pos[s][0] for s in c_strs) / len(c_strs)
-                    cy = sum(b_pos[s][1] for s in c_strs) / len(c_strs)
-                    for s in c_strs:
-                        b_pos[s][0] = cx + (b_pos[s][0] - cx) * scale
-                        b_pos[s][1] = cy + (b_pos[s][1] - cy) * scale
+                    eff_scale = base_scale
+                    if eff_scale < 1.0:
+                        min_d = subcomp_min_pair_dist(c_strs, b_pos)
+                        if min_d and min_d > 1e-3:
+                            eff_scale = max(eff_scale, min(1.0, 21.5 / min_d))
+                    if abs(eff_scale - 1.0) > 1e-3:
+                        cx = sum(b_pos[s][0] for s in c_strs) / len(c_strs)
+                        cy = sum(b_pos[s][1] for s in c_strs) / len(c_strs)
+                        for s in c_strs:
+                            b_pos[s][0] = cx + (b_pos[s][0] - cx) * eff_scale
+                            b_pos[s][1] = cy + (b_pos[s][1] - cy) * eff_scale
             combined_pos.update(b_pos)
 
         for sn in singleton_nodes:
@@ -6255,7 +6323,9 @@ def main():
                     raw_gexf_output = full_raw_gexf_str
             else:
                 # Classic coupled layout: single pass over the complete graph
-                p = Popen(layout_cmd, stdout=PIPE, stdin=PIPE, stderr=PIPE, text=True)
+                classic_threads = max(1, min(4, gmaker.detect_effective_cpus()))
+                classic_cmd = [layout_cmd[0], f"-Dpanaconda.threads={classic_threads}"] + layout_cmd[1:]
+                p = Popen(classic_cmd, stdout=PIPE, stdin=PIPE, stderr=PIPE, text=True)
                 raw_gexf_output, err = p.communicate(input=full_raw_gexf_str)
                 if err and err.strip():
                     logging.warning("--- Layout Algorithm STDERR ---")
