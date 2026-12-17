@@ -29,6 +29,26 @@ import xml.etree.ElementTree as ET
 import collections
 import concurrent.futures
 
+__version__ = "1.2.3"
+
+
+def get_panaconda_version():
+    pyproject_path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "pyproject.toml")
+    if os.path.isfile(pyproject_path):
+        try:
+            with open(pyproject_path, "r", encoding="utf-8") as fh:
+                m = re.search(r'^\s*version\s*=\s*["\']([^"\']+)["\']', fh.read(), re.MULTILINE)
+                if m:
+                    return m.group(1)
+        except OSError:
+            pass
+    try:
+        from importlib.metadata import version as _pkg_version
+        return _pkg_version("panaconda")
+    except Exception:
+        return __version__
+
+
 embed_info = False
 
 ##This script expects files which contain a list of consecutive protein family ID's for the replicons in an organism
@@ -871,16 +891,31 @@ class GraphMaker():
         Prevents combinatorial explosion by stopping hunts upon reconvergence 
         and only spawning hunts in unvisited territory.
         """
+        import heapq
+
         logging.warning("Detecting superbubbles via TFS Bounded Hunts...")
         UG = self.get_undirected_pg_graph()
-        
-        def get_node_genomes(n):
-            return set(self.pg_graph.nodes[n].get('features', {}).keys()) - {'info', 'md5', 'start', 'end'}
-            
-        def get_edge_genomes(u, v):
-            if UG.has_edge(u, v):
-                return set(UG.edges[u, v].get('genomes', set()))
-            return set()
+
+        non_genome_keys = {'info', 'md5', 'start', 'end'}
+        node_genomes = {
+            n: frozenset(self.pg_graph.nodes[n].get('features', {}).keys() - non_genome_keys)
+            for n in self.pg_graph.nodes()
+        }
+        edge_genomes_map = {}
+        for u, v, d in UG.edges(data=True):
+            eg = frozenset(d.get('genomes', ()))
+            edge_genomes_map[(u, v)] = eg
+            edge_genomes_map[(v, u)] = eg
+
+        # Pre-sort neighbors descending by edge genome support once (preserving exact UG.neighbors tie order)
+        sorted_adj = {}
+        raw_neighbors = {}
+        for n in self.pg_graph.nodes():
+            nbrs = list(UG.neighbors(n))
+            raw_neighbors[n] = nbrs
+            sw = [(s, len(edge_genomes_map[(n, s)]), edge_genomes_map[(n, s)]) for s in nbrs]
+            sw.sort(key=lambda x: x[1], reverse=True)
+            sorted_adj[n] = sw
 
         feat_to_idx = [0] * len(self.feature_index)
         for contigs in self.replicon_map.values():
@@ -888,209 +923,225 @@ class GraphMaker():
                 for idx, f_id in enumerate(f_arr):
                     feat_to_idx[f_id] = idx
 
-        def get_projected_highway_nodes(cv_node, highway_genomes, budget=max_depth):
-            import collections
+        def get_projected_highway_scores(cv_node, highway_genomes, budget=max_depth):
             target_nodes = collections.defaultdict(set)
             feat_dict = self.pg_graph.nodes[cv_node].get('features', {})
             for g in highway_genomes:
                 if g in feat_dict:
                     for c_id, f_list in feat_dict[g].items():
                         f_arr = self.replicon_map[g][c_id]
+                        f_len = len(f_arr)
                         for f_id in f_list:
                             start_idx = feat_to_idx[f_id]
-                            
-                            # --- FIX: Project Forward AND Backward to handle Inversions! ---
-                            # Project Forward
-                            for i in range(start_idx + 1, min(len(f_arr), start_idx + budget + 1)):
+
+                            # --- Project Forward AND Backward to handle Inversions ---
+                            end_fwd = min(f_len, start_idx + budget + 1)
+                            for i in range(start_idx + 1, end_fwd):
                                 nxt_pg = self.feature_index[f_arr[i]].pg_assignment
                                 if nxt_pg is not None:
                                     target_nodes[nxt_pg].add(g)
-                            # Project Backward
-                            for i in range(start_idx - 1, max(-1, start_idx - budget - 1), -1):
+                            end_bwd = max(-1, start_idx - budget - 1)
+                            for i in range(start_idx - 1, end_bwd, -1):
                                 nxt_pg = self.feature_index[f_arr[i]].pg_assignment
                                 if nxt_pg is not None:
                                     target_nodes[nxt_pg].add(g)
-                            # ---------------------------------------------------------------
-            return target_nodes        
+            return {k: len(v) for k, v in target_nodes.items()}
 
         class HuntState:
-            def __init__(self, origin, highway_genomes, target_nodes, budget):
+            __slots__ = (
+                "origin",
+                "highway_genomes",
+                "highway_len",
+                "target_scores",
+                "budget",
+                "best_score",
+                "current_path",
+                "best_path",
+            )
+
+            def __init__(self, origin, highway_genomes, highway_len, target_scores, budget):
                 self.origin = origin
                 self.highway_genomes = highway_genomes
-                self.target_nodes = target_nodes
+                self.highway_len = highway_len
+                self.target_scores = target_scores
                 self.budget = budget
                 self.best_score = 0
                 self.current_path = []
                 self.best_path = []
-                
+
             def clone(self):
-                new_hunt = HuntState(self.origin, self.highway_genomes, self.target_nodes, self.budget)
+                new_hunt = HuntState(
+                    self.origin,
+                    self.highway_genomes,
+                    self.highway_len,
+                    self.target_scores,
+                    self.budget,
+                )
                 new_hunt.best_score = self.best_score
-                new_hunt.current_path = list(self.current_path)
-                new_hunt.best_path = list(self.best_path)
+                new_hunt.current_path = self.current_path.copy()
+                # best_path is never mutated in place (replaced by .copy() on improvement)
+                new_hunt.best_path = self.best_path
                 return new_hunt
 
         class VisitPack:
-            def __init__(self, node, incoming_hunts, dfs_path):
+            __slots__ = ("node", "incoming_hunts", "visited", "added_to_dfs", "children", "returned_hunts")
+
+            def __init__(self, node, incoming_hunts):
                 self.node = node
                 self.incoming_hunts = incoming_hunts
-                self.dfs_path = dfs_path
                 self.visited = False
+                self.added_to_dfs = False
                 self.children = []
                 self.returned_hunts = []
 
         visited_global = set()
-        hunt_memo = {} # (node, hunt_origin) -> max_budget_seen
+        hunt_memo = {}  # (node, hunt_origin) -> max_budget_seen
         completed_bubbles = []
-        
+
         # Sort nodes by weight to prioritize starting the Homebase on the Core Highways
-        sorted_nodes = sorted(self.pg_graph.nodes(), key=lambda n: len(get_node_genomes(n)), reverse=True)
-                              
+        sorted_nodes = sorted(self.pg_graph.nodes(), key=lambda n: len(node_genomes[n]), reverse=True)
+
         for start_node in sorted_nodes:
             if start_node in visited_global:
                 continue
-                
-            stack = [VisitPack(start_node, [], set([start_node]))]
-            
+
+            # Maintain the active DFS ancestor set in O(1) on enter/exit instead of O(|dfs_path|) set copies per push
+            active_dfs_path = set()
+            stack = [VisitPack(start_node, [])]
+
             while stack:
                 cv = stack.pop()
-                
+
                 if not cv.visited:
                     cv.visited = True
-                    
-                    # USER FIX: Check if we are treading on previously mapped territory
-                    is_new_territory = cv.node not in visited_global
+                    cv_node = cv.node
+                    if cv_node not in active_dfs_path:
+                        active_dfs_path.add(cv_node)
+                        cv.added_to_dfs = True
+
+                    # Check if we are treading on previously mapped territory
+                    is_new_territory = cv_node not in visited_global
                     if is_new_territory:
-                        visited_global.add(cv.node)
-                    
+                        visited_global.add(cv_node)
+
                     active_hunts_to_pass = []
-                    node_gens = get_node_genomes(cv.node)
-                    
+
                     # 1. Evaluate Incoming Hunts (The Passengers)
                     for hunt in cv.incoming_hunts:
-                        hunt.current_path.append(cv.node)
+                        hunt.current_path.append(cv_node)
                         hunt.budget -= 1
-                        
-                        # --- NEW: Check the Projected Target Mass ---
-                        intersect_score = 0
-                        if cv.node in hunt.target_nodes:
-                            intersect_score = len(hunt.target_nodes[cv.node])
-                            
-                            # STRICTLY GREATER THAN: Freezes the path at the FIRST node 
+
+                        # Check the Projected Target Mass
+                        intersect_score = hunt.target_scores.get(cv_node, 0)
+                        if intersect_score > hunt.best_score:
+                            # STRICTLY GREATER THAN: Freezes the path at the FIRST node
                             # of maximum convergence, ignoring the rest of the highway tail.
-                            if intersect_score > hunt.best_score:
-                                hunt.best_score = intersect_score
-                                hunt.best_path = list(hunt.current_path)
-                                
-                        # We only early-resolve if we hit exactly 100%. 
+                            hunt.best_score = intersect_score
+                            hunt.best_path = hunt.current_path.copy()
+
+                        # We only early-resolve if we hit exactly 100%.
                         # Otherwise, keep exploring the budget to find the bulk merge!
-                        is_100_percent = (intersect_score == len(hunt.highway_genomes))
-                        
+                        is_100_percent = (intersect_score == hunt.highway_len)
+
                         if hunt.budget > 0 and not is_100_percent:
-                            memo_key = (cv.node, hunt.origin)
+                            memo_key = (cv_node, hunt.origin)
                             if hunt.budget > hunt_memo.get(memo_key, -1):
                                 hunt_memo[memo_key] = hunt.budget
                                 active_hunts_to_pass.append(hunt)
                             else:
-                                cv.returned_hunts.append(hunt) # Pruned
+                                cv.returned_hunts.append(hunt)  # Pruned
                         else:
-                            cv.returned_hunts.append(hunt) # Budget exhausted or 100% resolved
-                            
-                    # 2. Check for Divergence 
-                    successors = list(UG.neighbors(cv.node))
-                    succ_weights = [(succ, len(get_edge_genomes(cv.node, succ))) for succ in successors]
-                    succ_weights.sort(key=lambda x: x[1], reverse=True)
-                    
-                    valid_succ_weights = [(s, w) for s, w in succ_weights if s not in cv.dfs_path]
-                    stack.append(cv) # Re-push for bottom-up
-                    
+                            cv.returned_hunts.append(hunt)  # Budget exhausted or 100% resolved
+
+                    # 2. Check for Divergence
+                    valid_succ = [item for item in sorted_adj[cv_node] if item[0] not in active_dfs_path]
+                    stack.append(cv)  # Re-push for bottom-up
+
+                    # Precompute new dirt-road hunt projection at most once per branching node
+                    has_branch_in_new = (is_new_territory and len(valid_succ) > 1)
+                    heaviest_succ_id = valid_succ[0][0] if has_branch_in_new else None
+                    heaviest_fp = valid_succ[0][2] if has_branch_in_new else None
+                    spawned_target_scores = None
+                    can_spawn_here = False
+                    if has_branch_in_new and len(heaviest_fp) > 0:
+                        if not any(heaviest_fp.issubset(ah.highway_genomes) for ah in active_hunts_to_pass):
+                            can_spawn_here = True
+                            spawned_target_scores = get_projected_highway_scores(cv_node, heaviest_fp, max_depth)
+
                     # 3. Prepare Children
                     passed_hunts = set()
-                    for succ, weight in reversed(valid_succ_weights):
-                        edge_gens = get_edge_genomes(cv.node, succ)
+                    for succ, weight, edge_gens in reversed(valid_succ):
                         hunts_for_child = []
                         for h in active_hunts_to_pass:
                             if not edge_gens.issubset(h.highway_genomes):
                                 hunts_for_child.append(h.clone())
                                 passed_hunts.add(h)
-                        
-                        # USER FIX: ONLY spawn new hunts if we are in unvisited territory!
-                        if is_new_territory and len(valid_succ_weights) > 1:
-                            heaviest_succ_id = valid_succ_weights[0][0]
-                            
-                            # --- CRITICAL FIX: ONLY SPAWN SCOUTS DOWN THE DIRT ROAD! ---
-                            # Do not let the Highway hunt for itself, or it creates 1-hop fake bubbles!
-                            if succ != heaviest_succ_id:
-                                highway_fingerprint = get_edge_genomes(cv.node, heaviest_succ_id)
-                                
-                                if len(highway_fingerprint) > 0:
-                                    # Subset Checking 
-                                    is_subset = False
-                                    for active_hunt in active_hunts_to_pass:
-                                        if highway_fingerprint.issubset(active_hunt.highway_genomes):
-                                            is_subset = True
-                                            break
-                                    
-                                    if not is_subset:
-                                        target_nodes = get_projected_highway_nodes(cv.node, highway_fingerprint, max_depth)
-                                        new_hunt = HuntState(origin=cv.node, highway_genomes=highway_fingerprint, target_nodes=target_nodes, budget=max_depth)
-                                        hunts_for_child.append(new_hunt)
-                            # -------------------------------------------------------------
-                                        
+
+                        # ONLY spawn new scouts down the dirt road in unvisited territory
+                        if can_spawn_here and succ != heaviest_succ_id:
+                            new_hunt = HuntState(
+                                origin=cv_node,
+                                highway_genomes=heaviest_fp,
+                                highway_len=len(heaviest_fp),
+                                target_scores=spawned_target_scores,
+                                budget=max_depth,
+                            )
+                            hunts_for_child.append(new_hunt)
+
                         if succ not in visited_global or hunts_for_child:
-                            child_dfs_path = set(cv.dfs_path)
-                            child_dfs_path.add(succ)
-                            child_pack = VisitPack(succ, hunts_for_child, child_dfs_path)
+                            child_pack = VisitPack(succ, hunts_for_child)
                             cv.children.append(child_pack)
                             stack.append(child_pack)
-                            
+
                     for h in active_hunts_to_pass:
                         if h not in passed_hunts:
                             cv.returned_hunts.append(h)
-                #vastly simplified            
+
                 else:
                     # ---------------------------------------------------------
                     # BOTTOM-UP / TAIL-END RECURSION
                     # ---------------------------------------------------------
+                    cv_node = cv.node
+                    if cv.added_to_dfs:
+                        active_dfs_path.remove(cv_node)
+
                     for child in cv.children:
                         cv.returned_hunts.extend(child.returned_hunts)
-                        
+
                     hunts_to_pass_up = []
                     my_hunts = []
                     for h in cv.returned_hunts:
-                        if h.origin == cv.node:
+                        if h.origin == cv_node:
                             my_hunts.append(h)
                         else:
                             hunts_to_pass_up.append(h)
-                            
+
                     if my_hunts:
-                         # 1. Grab all hunts that successfully found at least 50% of the highway
-                        winning_hunts = []
-                        for h in my_hunts:
-                            highway_size = len(h.highway_genomes)
-                            if h.best_score > 0 and h.best_score >= (highway_size * 0.5):
-                                winning_hunts.append(h)
-                        
+                        # 1. Grab all hunts that successfully found at least 50% of the highway
+                        winning_hunts = [
+                            h for h in my_hunts
+                            if h.best_score > 0 and h.best_score >= (h.highway_len * 0.5)
+                        ]
+
                         if winning_hunts:
                             # 2. What was the absolute best convergence any scout found?
                             max_score = max(h.best_score for h in winning_hunts)
                             best_hunts = [h for h in winning_hunts if h.best_score == max_score]
-                            
+
                             # 3. Group them by their agreed Exit Node
                             exit_groups = {}
                             for h in best_hunts:
                                 exit_node = h.best_path[-1]
                                 exit_groups.setdefault(exit_node, []).append(h.best_path)
-                            
+
                             # 4. Highway Backfill and Bubble Annotation
-                            import heapq
                             for exit_node, paths in exit_groups.items():
                                 highway_path = []
                                 highway_genomes = winning_hunts[0].highway_genomes
-                                
-                                # Find the highest-support shortest path matching highway_genomes from cv.node to exit_node
-                                hq = [(-len(highway_genomes), 0, 0, cv.node, [])]
-                                best_seen = {cv.node: (len(highway_genomes), 0)}
+
+                                # Find the highest-support shortest path matching highway_genomes from cv_node to exit_node
+                                hq = [(-len(highway_genomes), 0, 0, cv_node, [])]
+                                best_seen = {cv_node: (len(highway_genomes), 0)}
                                 while hq:
                                     neg_min_ov, hops, neg_tot_ov, curr_n, c_path = heapq.heappop(hq)
                                     if curr_n == exit_node:
@@ -1100,10 +1151,10 @@ class GraphMaker():
                                         continue
                                     min_ov = -neg_min_ov
                                     tot_ov = -neg_tot_ov
-                                    for s in UG.neighbors(curr_n):
-                                        if s == cv.node or s in c_path:
+                                    for s in raw_neighbors[curr_n]:
+                                        if s == cv_node or s in c_path:
                                             continue
-                                        ov = len(get_edge_genomes(curr_n, s).intersection(highway_genomes))
+                                        ov = len(edge_genomes_map[(curr_n, s)].intersection(highway_genomes))
                                         if ov == 0:
                                             continue
                                         nxt_min_ov = min(min_ov, ov)
@@ -1112,15 +1163,15 @@ class GraphMaker():
                                         if prev_best is None or (nxt_min_ov, -nxt_hops) > (prev_best[0], -prev_best[1]):
                                             best_seen[s] = (nxt_min_ov, nxt_hops)
                                             heapq.heappush(hq, (-nxt_min_ov, nxt_hops, -(tot_ov + ov), s, c_path + [s]))
-                                    
+
                                 if highway_path and highway_path[-1] == exit_node:
                                     paths.append(highway_path)
 
                                 completed_bubbles.append({
-                                    'origin': cv.node,
+                                    'origin': cv_node,
                                     'winning_paths': paths
                                 })
-                            
+
                     cv.returned_hunts = hunts_to_pass_up
 
         # 5. Annotate Graph
@@ -6131,9 +6182,17 @@ class pFamGraph(nx.DiGraph):
 
 
 def main():
+    panaconda_version = get_panaconda_version()
     parser = argparse.ArgumentParser()
 
     parser.set_defaults(file_type="patric_tab")
+    parser.add_argument(
+        "--version",
+        "-V",
+        action="version",
+        version=f"panaconda {panaconda_version}",
+        help="show program's version number and exit",
+    )
     #parser.add_argument('--break_conflict', help='Uses methods for dealing with latent updating to APIs', required=False, default=False, action='store_true')
     parser.add_argument('--no_function', help='no functions as labels. keep file size smaller.', required=False, default=False, action='store_true')
     parser.add_argument('--order_contigs', choices=["none","area","tfs"], help='produce output that orders contigs for rectilinear layout', required=False, default="none")
@@ -6170,6 +6229,7 @@ def main():
     formatter = logging.Formatter('%(asctime)s - %(message)s')
     handler.setFormatter(formatter)
     root.addHandler(handler)
+    logging.warning(f"Panaconda v{panaconda_version}")
     global embed_info
     embed_info=pargs.embed_info
 
